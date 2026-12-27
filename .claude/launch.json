@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "kearsage", "runtimeExecutable": ".venv/bin/python", "runtimeArgs": ["main.py", "--no-window", "--port", "8766"], "port": 8766 }
+  ]
+}

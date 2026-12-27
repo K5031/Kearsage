@@ -1,0 +1,327 @@
+"""Local HTTP API + static UI for Kearsage."""
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import anthropic
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import ai, papers, store
+
+app = FastAPI(title="Kearsage")
+STATIC = Path(__file__).parent / "static"
+
+
+@app.middleware("http")
+async def no_stale_ui(request, call_next):
+    """Make the window re-check UI files so app updates show up without clearing caches."""
+    resp = await call_next(request)
+    if request.url.path == "/" or (request.url.path.startswith("/static/") and "/lib/" not in request.url.path):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+def sse(gen):
+    def wrap():
+        try:
+            for item in gen:
+                yield f"data: {json.dumps(item)}\n\n"
+        except ai.NoKey as e:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(e), 'nokey': True})}\n\n"
+        except anthropic.AuthenticationError:
+            yield f"data: {json.dumps({'type': 'error', 'error': 'Your Anthropic API key was rejected. Check it in Settings.', 'nokey': True})}\n\n"
+        except anthropic.APIStatusError as e:
+            yield f"data: {json.dumps({'type': 'error', 'error': f'Claude API error {e.status_code}: {e.message}'})}\n\n"
+        except anthropic.APIConnectionError:
+            yield f"data: {json.dumps({'type': 'error', 'error': 'Could not reach the Claude API. Check your connection.'})}\n\n"
+        except Exception as e:  # noqa: BLE001
+            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
+
+    return StreamingResponse(
+        wrap(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
+
+
+def _paper(pid):
+    p = store.library().get(pid)
+    if not p:
+        raise HTTPException(404, "Paper not in library")
+    return p
+
+
+# ---------- settings
+@app.get("/api/config")
+def get_config():
+    cfg = store.get_config()
+    key = cfg.pop("api_key")
+    import os
+
+    cfg["has_key"] = bool(key or os.environ.get("ANTHROPIC_API_KEY"))
+    cfg["key_hint"] = ("…" + key[-4:]) if key else ("from environment" if os.environ.get("ANTHROPIC_API_KEY") else "")
+    cfg["levels"] = [{"id": k, "label": ai.LEVELS[k]["label"]} for k in ai.LEVEL_ORDER]
+    return cfg
+
+
+@app.post("/api/config")
+async def set_config(req: Request):
+    body = await req.json()
+    if "api_key" in body and not body["api_key"]:
+        body.pop("api_key")  # blank field = keep existing key
+    if body.get("clear_key"):
+        body["api_key"] = ""
+    if "level" in body:
+        body["level"] = ai.level_of(body["level"])
+    store.save_config(body)
+    return get_config()
+
+
+# ---------- library / opening papers
+@app.get("/api/library")
+def get_library():
+    lib = sorted(store.library().values(), key=lambda p: p.get("opened_at", 0), reverse=True)
+    for p in lib:
+        p["gist_levels"] = store.gist_levels(p["id"])
+        p["has_pdf"] = (store.PDFS / f"{store.safe_id(p['id'])}.pdf").exists()
+    return lib
+
+
+@app.post("/api/open")
+async def open_paper(req: Request):
+    """Open by arXiv URL/ID, or by title search (returns candidates)."""
+    body = await req.json()
+    q = (body.get("query") or "").strip()
+    if not q:
+        raise HTTPException(400, "Type an arXiv link, ID or title")
+    paper = body.get("paper")  # a feed card passes its metadata straight through
+    if not paper:
+        aid = papers.parse_arxiv_id(q)
+        if aid:
+            paper = papers.arxiv_by_id(aid)
+            if not paper:
+                raise HTTPException(404, f"arXiv has no paper {aid}")
+        else:
+            cands = papers.arxiv_search_title(q)
+            if not cands:
+                raise HTTPException(404, "No arXiv paper found for that title")
+            return {"candidates": cands}
+    try:
+        papers.ensure_pdf(paper)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Couldn't download the PDF: {e}") from e
+    paper["opened_at"] = time.time()
+    return {"paper": store.upsert_paper(paper)}
+
+
+@app.post("/api/upload")
+async def upload(req: Request, name: str = "paper.pdf"):
+    data = await req.body()
+    try:
+        p = papers.import_local_pdf(name, data)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    p["opened_at"] = time.time()
+    return {"paper": store.upsert_paper(p)}
+
+
+@app.post("/api/save")
+async def save_for_later(req: Request):
+    paper = (await req.json())["paper"]
+    paper = {k: v for k, v in paper.items() if k != "in_library"}
+    paper["saved"] = True
+    paper.setdefault("opened_at", time.time())
+    return {"paper": store.upsert_paper(paper)}
+
+
+@app.delete("/api/library/{pid}")
+def delete_paper(pid: str):
+    store.remove_paper(pid)
+    return {"ok": True}
+
+
+@app.get("/api/pdf/{pid}")
+def pdf(pid: str):
+    _paper(pid)
+    path = store.PDFS / f"{store.safe_id(pid)}.pdf"
+    if not path.exists():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="application/pdf")
+
+
+# ---------- gist
+@app.get("/api/gist/{pid}")
+def gist(pid: str, level: str = "medium", regen: int = 0):
+    paper = _paper(pid)
+    level = ai.level_of(level)
+    cached = None if regen else store.get_gist(pid, level)
+
+    def gen():
+        if cached:
+            yield {"type": "text", "text": cached}
+            yield {"type": "done", "cached": True}
+            return
+        yield {"type": "status", "status": "Reading the paper…"}
+        buf = []
+        for kind, val in ai.gist(paper, level):
+            if kind == "text":
+                buf.append(val)
+                yield {"type": "text", "text": val}
+            else:
+                yield {"type": "status", "status": val}
+        store.save_gist(pid, level, "".join(buf))
+        yield {"type": "done"}
+
+    return sse(gen())
+
+
+# ---------- chat
+@app.get("/api/chat/{pid}")
+def chat_history(pid: str):
+    return store.get_chat(pid)
+
+
+@app.delete("/api/chat/{pid}")
+def chat_clear(pid: str):
+    store.save_chat(pid, [])
+    return {"ok": True}
+
+
+@app.post("/api/chat/{pid}")
+async def chat(pid: str, req: Request):
+    paper = _paper(pid)
+    body = await req.json()
+    q = (body.get("message") or "").strip()
+    if not q:
+        raise HTTPException(400, "Empty question")
+    level = ai.level_of(body.get("level", "medium"))
+    history = store.get_chat(pid)
+
+    def gen():
+        buf = []
+        for kind, val in ai.chat(paper, history, q, level):
+            if kind == "text":
+                buf.append(val)
+                yield {"type": "text", "text": val}
+            else:
+                yield {"type": "status", "status": val}
+        store.save_chat(pid, history + [{"role": "user", "content": q}, {"role": "assistant", "content": "".join(buf)}])
+        yield {"type": "done"}
+
+    return sse(gen())
+
+
+# ---------- discovery
+_job = {"running": False, "log": [], "error": None}
+
+
+def _run_discover(days):
+    _job.update(running=True, log=[], error=None)
+    log = _job["log"].append
+    try:
+        cfg = store.get_config()
+        found = papers.discover(cfg["interests"], cfg["categories"], days=days, on_progress=log)
+        log(f"Found {len(found)} recent papers")
+        if found:
+            old = {p["id"]: p for p in store.get_feed()["papers"]}
+            # keep earlier AI scores so we only pay to triage genuinely new papers
+            for p in found:
+                if p["id"] in old and old[p["id"]].get("plain"):
+                    p["plain"] = old[p["id"]]["plain"]
+                if p["id"] in old and "importance" in old[p["id"]]:
+                    for k in ("relevance", "importance", "why", "tags"):
+                        p[k] = old[p["id"]].get(k)
+            log("Looking up citation counts (Semantic Scholar)…")
+            cites = papers.semantic_scholar([p["id"] for p in found])
+            for p in found:
+                p.update(cites.get(p["id"], {}))
+            todo = [p for p in found if "importance" not in p]
+            if todo:
+                try:
+                    scores = ai.score(todo, on_progress=log)
+                    for p in todo:
+                        p.update(scores.get(p["id"], {}))
+                except (ai.NoKey, anthropic.AuthenticationError):
+                    log("No valid API key: skipped AI importance/relevance scoring. Add a key in Settings.")
+                except Exception as e:  # noqa: BLE001 - never lose the feed over scoring
+                    log(f"AI scoring failed: {e}")
+            level = ai.level_of(cfg.get("level"))
+            need = [p for p in found if level not in p.get("plain", {})]
+            if need and cfg.get("plain_titles", True):
+                try:
+                    for pid, t in ai.plain_titles(need, level, on_progress=log).items():
+                        next(p for p in found if p["id"] == pid).setdefault("plain", {})[level] = t
+                except Exception as e:  # noqa: BLE001
+                    log(f"Couldn't simplify titles: {e}")
+        store.save_feed({"papers": found, "updated": time.time(), "days": days})
+        log("Done")
+    except Exception as e:  # noqa: BLE001
+        _job["error"] = str(e)
+        log(f"Error: {e}")
+    finally:
+        _job["running"] = False
+
+
+@app.post("/api/discover")
+async def discover(req: Request):
+    body = await req.json()
+    if _job["running"]:
+        return {"started": False}
+    threading.Thread(target=_run_discover, args=(int(body.get("days", 14)),), daemon=True).start()
+    return {"started": True}
+
+
+@app.get("/api/discover/status")
+def discover_status():
+    return _job
+
+
+_titles_lock = threading.Lock()
+
+
+@app.post("/api/plain-titles")
+async def plain_titles(req: Request):
+    """Simplify feed titles at a level (only the ones not done yet). Returns {id: title}."""
+    level = ai.level_of((await req.json()).get("level"))
+
+    def work():
+        with _titles_lock:
+            feed = store.get_feed()
+            need = [p for p in feed["papers"] if level not in p.get("plain", {})]
+            if need:
+                got = ai.plain_titles(need, level)
+                for p in feed["papers"]:
+                    if p["id"] in got:
+                        p.setdefault("plain", {})[level] = got[p["id"]]
+                store.save_feed(feed)
+            return {p["id"]: p["plain"][level] for p in feed["papers"] if level in p.get("plain", {})}
+
+    try:
+        from starlette.concurrency import run_in_threadpool
+
+        return {"level": level, "titles": await run_in_threadpool(work)}
+    except ai.NoKey as e:
+        raise HTTPException(401, str(e)) from e
+    except anthropic.AuthenticationError as e:
+        raise HTTPException(401, "Your Anthropic API key was rejected. Check it in Settings.") from e
+    except anthropic.APIError as e:
+        raise HTTPException(502, f"Claude API error: {e}") from e
+
+
+@app.get("/api/feed")
+def feed():
+    f = store.get_feed()
+    lib = store.library()
+    for p in f["papers"]:
+        p["in_library"] = p["id"] in lib
+    return f
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")

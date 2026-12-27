@@ -1,0 +1,11 @@
+line-length = 120
+target-version = "py313"
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+# Prompts are long text and stay readable as they are; the formatter keeps code lines short.
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+# Tests point KEARSAGE_DATA at a temp dir before importing app, so they never touch your data.
+"tests/*" = ["E402"]

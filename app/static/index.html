@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kearsage</title>
+<link rel="stylesheet" href="/static/lib/katex.min.css">
+<link rel="stylesheet" href="/static/kearsage.css?v=3">
+<script src="/static/lib/marked.min.js"></script>
+<script src="/static/lib/purify.min.js"></script>
+<script src="/static/lib/katex.min.js"></script>
+<script src="/static/lib/chart.umd.min.js"></script>
+<script src="/static/lib/mermaid.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Kearsage</div>
+  <nav class="tabs">
+    <button data-view="discover" class="active">Discover</button>
+    <button data-view="library">Library</button>
+    <button data-view="reader" id="tab-reader" disabled>Reader</button>
+  </nav>
+  <form id="open-form" class="openbox">
+    <input id="open-input" placeholder="Paste an arXiv link or ID, or type a title…" autocomplete="off">
+    <button type="submit" class="primary">Open</button>
+    <label class="btn ghost" title="Open a PDF from your computer">Upload<input type="file" id="upload" accept="application/pdf" hidden></label>
+  </form>
+  <button id="settings-btn" class="icon" title="Settings">⚙</button>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<!-- DISCOVER -->
+<main id="view-discover" class="view active">
+  <aside class="filters">
+    <h3>Find new papers</h3>
+    <div class="row">
+      <select id="d-days">
+        <option value="3">Last 3 days</option>
+        <option value="7">Last 7 days</option>
+        <option value="14" selected>Last 14 days</option>
+        <option value="30">Last 30 days</option>
+      </select>
+      <button id="d-run" class="primary">Search</button>
+    </div>
+    <p class="muted small" id="d-interests"></p>
+    <div id="d-log" class="log small"></div>
+
+    <h3>Titles</h3>
+    <label class="check"><input type="checkbox" id="f-plain"> Rewrite titles in plain words</label>
+    <div class="levels compact" id="d-levels" title="How simple should the titles be?"></div>
+
+    <h3>Filter</h3>
+    <label>Search <input id="f-text" placeholder="words in title/abstract"></label>
+    <label>Min importance <span id="f-imp-v">1</span><input type="range" id="f-imp" min="1" max="10" value="1"></label>
+    <label>Min relevance <span id="f-rel-v">1</span><input type="range" id="f-rel" min="1" max="10" value="1"></label>
+    <label>Published within
+      <select id="f-age"><option value="0">Any time</option><option value="2">2 days</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option></select>
+    </label>
+    <label>Category <select id="f-cat"><option value="">All</option></select></label>
+    <label>Topic <select id="f-topic"><option value="">All</option></select></label>
+    <label class="check"><input type="checkbox" id="f-code"> Has code / weights</label>
+    <label class="check"><input type="checkbox" id="f-hide"> Hide papers already in my library</label>
+    <label>Sort by
+      <select id="f-sort">
+        <option value="score">Best match (importance × relevance)</option>
+        <option value="importance">Importance</option>
+        <option value="relevance">Relevance</option>
+        <option value="date">Newest</option>
+        <option value="citations">Citations</option>
+      </select>
+    </label>
+    <p class="muted small">Importance is an AI estimate from the abstract, not a fact. Brand-new papers have few citations, so citations matter more for older ones.</p>
+  </aside>
+  <section class="feed">
+    <div class="feed-head"><span id="feed-count"></span><span id="feed-updated" class="muted small"></span></div>
+    <div id="feed-list"></div>
+  </section>
+</main>
+
+<!-- LIBRARY -->
+<main id="view-library" class="view">
+  <section class="library">
+    <h2>Your papers</h2>
+    <div id="lib-list"></div>
+  </section>
+</main>
+
+<!-- READER -->
+<main id="view-reader" class="view">
+  <div class="reader-head">
+    <div class="titles">
+      <div id="r-plain" class="r-plain hidden"></div>
+      <h2 id="r-title"></h2>
+      <div id="r-meta" class="muted small"></div>
+    </div>
+    <div class="reader-controls">
+      <div class="levels" id="levels" title="How technical should the explanation be?"></div>
+      <button id="toggle-pdf" class="ghost small">Hide PDF</button>
+    </div>
+  </div>
+  <div class="split" id="split">
+    <div class="pdf-pane" id="pdf-pane">
+      <div class="pdf-bar"><button class="ghost small" onclick="zoomPdf(-1)" title="Zoom out">−</button><button class="ghost small" id="pdf-zoom" onclick="zoomPdf(0)" title="Fit width">100%</button><button class="ghost small" onclick="zoomPdf(1)" title="Zoom in">+</button><span class="muted small" id="pdf-count"></span></div>
+      <div class="pdf-pages" id="pdf-pages"></div>
+    </div>
+    <div class="ai-pane">
+      <div class="subtabs">
+        <button data-sub="gist" class="active">The gist</button>
+        <button data-sub="ask">Ask about it</button>
+        <span class="spacer"></span>
+        <button id="regen" class="ghost small" title="Write this level's explanation again">Rewrite</button>
+      </div>
+      <div id="sub-gist" class="sub active">
+        <div id="gist-status" class="status hidden"></div>
+        <article id="gist" class="md"></article>
+      </div>
+      <div id="sub-ask" class="sub">
+        <div id="chat" class="chat"></div>
+        <div class="suggest" id="suggest"></div>
+        <form id="chat-form" class="chat-form">
+          <textarea id="chat-input" rows="2" placeholder="Ask anything about this paper…"></textarea>
+          <div class="chat-actions">
+            <button type="button" id="chat-clear" class="ghost small">Clear chat</button>
+            <button type="submit" class="primary">Ask</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- SETTINGS -->
+<dialog id="settings">
+  <form method="dialog" id="settings-form">
+    <h2>Settings</h2>
+    <label>Anthropic API key
+      <input type="password" id="s-key" placeholder="sk-ant-…" autocomplete="off">
+      <span class="muted small" id="s-key-hint"></span>
+    </label>
+    <label>Your interests <span class="muted small">(one per line; used to find papers and judge relevance)</span>
+      <textarea id="s-interests" rows="5"></textarea>
+    </label>
+    <label>arXiv categories <span class="muted small">(comma-separated, e.g. cs.LG, cs.CV, stat.ML; leave empty for all)</span>
+      <input id="s-cats">
+    </label>
+    <label>Default explanation level <select id="s-level"></select></label>
+    <p class="muted small">Stored only on this computer, in the app's data folder.</p>
+    <div class="row end">
+      <button value="cancel" class="ghost">Cancel</button>
+      <button id="s-save" value="save" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="pick">
+  <form method="dialog">
+    <h2>Which paper?</h2>
+    <div id="pick-list"></div>
+    <div class="row end"><button value="cancel" class="ghost">Cancel</button></div>
+  </form>
+</dialog>
+
+<script src="/static/render.js?v=3"></script>
+<script src="/static/pdfview.js?v=3"></script>
+<script src="/static/app.js?v=3"></script>
+</body>
+</html>
