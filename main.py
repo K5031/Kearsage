@@ -4,6 +4,7 @@ Falls back to a Chromium app window, then to your browser, if no native web view
 """
 
 import argparse
+import os
 import shutil
 import socket
 import subprocess
@@ -56,7 +57,7 @@ def native_window(url):
         gui="gtk",
         icon=str(ICON) if ICON.exists() else None,
         private_mode=False,
-        storage_path=str(ROOT / "data" / "webview"),
+        storage_path=str(Path(os.environ.get("KEARSAGE_DATA", ROOT / "data")) / "webview"),
     )
 
 
@@ -108,11 +109,10 @@ def main():
                 return
             except Exception as e:  # noqa: BLE001
                 print(f"Native window unavailable ({e}); using a browser window instead.")
-        if not args.no_window:
-            if not chromium_window(url):
-                webbrowser.open(url)
-                print("Press Ctrl+C to quit.")
-                thread.join()
+        if not chromium_window(url):
+            webbrowser.open(url)
+            print("Press Ctrl+C to quit.")
+            thread.join()
     except KeyboardInterrupt:
         pass
     finally:

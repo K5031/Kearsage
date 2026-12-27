@@ -121,9 +121,11 @@
     }
   }
 
+  // Paper text can steer what Claude writes: no forms, styles or remote images in its output.
+  const SANITIZE = { FORBID_TAGS: ["style", "form", "input", "button", "textarea", "select", "img"] };
   window.renderMarkdown = function (el, md, complete = true) {
     const { md: safe, maths } = protectMath(md);
-    let html = DOMPurify.sanitize(marked.parse(safe, { gfm: true, breaks: false }));
+    let html = DOMPurify.sanitize(marked.parse(safe, { gfm: true, breaks: false }), SANITIZE);
     html = restoreMath(html, maths);
     el.innerHTML = html;
     el.querySelectorAll("a[href^='http']").forEach((a) => { a.target = "_blank"; a.rel = "noopener"; });

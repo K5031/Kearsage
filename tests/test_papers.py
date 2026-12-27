@@ -45,10 +45,29 @@ def test_discover_merges_topics_and_drops_old_papers() -> None:
     new = papers._parse_atom(ATOM_FEED)[0]
     old = dict(new, id="1001.00001", published="2010-01-01", abstract="nothing")
     papers._arxiv_api = lambda params: [dict(new), dict(old)]
-    found = papers.discover(["topic a", "topic b"], ["cs.LG"], days=7)
-    assert [p["id"] for p in found] == ["2401.12345"]
+    found, failed = papers.discover(["topic a", "topic b"], ["cs.LG"], days=7)
+    assert [p["id"] for p in found] == ["2401.12345"] and failed == []
     assert found[0]["matched"] == ["topic a", "topic b"]
     assert found[0]["has_code"] is True
+
+
+def test_discover_reports_topics_arxiv_failed_on() -> None:
+    def flaky(params):
+        if "broken" in params["search_query"]:
+            raise OSError("503")
+        return []
+
+    papers._arxiv_api = flaky
+    assert papers.discover(["fine", "broken"], [], days=7) == ([], ["broken"])
+
+
+def test_only_arxiv_pdfs_are_downloaded() -> None:
+    for url in ("file:///etc/passwd", "http://169.254.169.254/", ""):
+        try:
+            papers.ensure_pdf({"id": "x1", "pdf_url": url})
+        except RuntimeError:
+            continue
+        raise AssertionError(f"downloaded {url}")
 
 
 def test_semantic_scholar_skips_unknown_papers() -> None:

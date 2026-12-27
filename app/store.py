@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 import threading
 from pathlib import Path
 
@@ -31,11 +32,12 @@ def _read(path: Path, default):
 
 
 def _write(path: Path, obj, private=False):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, indent=2))
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=2)
     if private:
         os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    os.replace(tmp, path)
 
 
 def safe_id(pid: str) -> str:
@@ -105,9 +107,18 @@ def save_chat(pid, msgs):
     _write(CHATS / f"{safe_id(pid)}.json", msgs)
 
 
+def append_chat(pid, msgs):
+    with _lock:
+        save_chat(pid, get_chat(pid) + msgs)
+
+
 # ---- discovery feed
 def get_feed():
     return _read(DATA / "feed.json", {"papers": [], "updated": None})
+
+
+# Search and title rewriting both rewrite the feed: hold this from reading it to saving it.
+feed_lock = threading.Lock()
 
 
 def save_feed(feed):

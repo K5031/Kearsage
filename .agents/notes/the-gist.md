@@ -15,19 +15,27 @@ explanation from the abstract or extracted text alone misses them and invents no
 checkable.
 
 ### Decision
-`app/ai.py` sends the PDF as a base64 `document` block with a one-hour cache, so the chat
-and other levels reuse it. Over 30 MB it falls back to the text pypdf extracts. The model
-is `claude-opus-5-5`: high effort for the gist, medium for chat. Every number in a chart
-must name the table or figure it came from.
+`app/ai.py` sends the PDF as a base64 `document` block with a one-hour cache. The cache
+key is the prefix up to that block, so the gist at every level and the chat send one
+system prompt (`SYSTEM`) and put the paper first; what differs (the level's instructions,
+the chat's) comes after it in the user turn. Over 22 MB, which base64 would push past the
+32 MB request limit, it falls back to the text pypdf extracts. The model is
+`claude-opus-5-5`: high effort for the gist, medium for chat. Every number in a chart must
+name the table or figure it came from.
 
 ### Alternatives considered
 - Extracted text only: cheaper, but loses figures and tables; kept only as the fallback
-  for PDFs over the request limit.
+  for PDFs too large to send.
+- A system prompt per level: what the first version did; each level then wrote its own
+  cache entry at the one-hour write price and none read another's.
 - Abstract only: what the Discover feed uses to triage, too thin to judge a paper on.
 
 ### Consequences
-A 15-page paper costs about 20–30k input tokens per explanation. Follow-up questions and
-further levels within the hour read the PDF from cache.
+A 15-page paper costs about 20–30k input tokens for its first explanation; other levels
+and questions within the hour read the PDF from cache. Whether the chat, at medium
+effort, hits the cache the gist wrote at high effort is up to the API; later questions
+hit the chat's own. The page limit the API sets on PDFs is not checked: a very long PDF
+fails with the API's error.
 
 ## One explanation per level, kept
 

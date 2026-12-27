@@ -16,7 +16,10 @@ nearly all of them, so they cannot rank what is worth a look.
 and gets importance (1–10, for the field), relevance (1–10, for the user's interests), a
 one-line why and tags. Semantic Scholar citation counts are fetched best-effort and shown
 beside the scores, never mixed into them. Scores and plain titles of papers already in the
-feed are kept on the next Search, so only new papers are paid for.
+feed are kept on the next Search, so only new papers are paid for. When arXiv fails on
+every interest the feed is left as it was; when it fails on some, their papers stay with
+their scores. Search and title rewriting save the feed under one lock (`store.feed_lock`),
+each re-reading it first so neither drops what the other wrote.
 
 ### Alternatives considered
 - Citation counts as the ranking: empty for recent papers.
@@ -39,7 +42,7 @@ could not be scanned.
 `ai.plain_titles` rewrites titles from title and abstract, in batches of 40 at low
 effort, with a style per explanation level (`TITLE_STYLE`). They are stored in the feed
 as `plain.<level>`, made once per level: on Search at the current level, and through
-`POST /api/plain-titles` when the level changes. The real title stays under the plain one.
+`POST /api/plain-titles` when the user picks a level. Launching the app never writes them. The real title stays under the plain one.
 The **Rewrite titles in plain words** switch is the `plain_titles` setting, so the server
 skips them too when it is off.
 

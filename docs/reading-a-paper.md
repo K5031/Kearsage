@@ -18,7 +18,9 @@ Claude reads the whole PDF, figures and tables included, and writes:
 - the big idea, a diagram of how it works, a chart of the results (each number names the
   table or figure it came from), the maths for your level, the catches, and a reading plan.
 
-An explanation of a 15-page paper is about 20–30k input tokens on your key.
+The first explanation of a 15-page paper is about 20–30k input tokens on your key. For an
+hour after, other levels and questions reuse the paper Claude already read, so they cost
+much less.
 
 ## Levels
 
@@ -32,8 +34,7 @@ again. Changing level outside the Reader writes nothing until you open the Reade
 ## Ask about it
 
 Under **Ask about it**, ask anything about the paper. Answers say where in the paper they
-come from and follow your level. Questions within an hour of opening reuse the paper
-Claude already read, so they cost much less. **Clear chat** starts over.
+come from and follow your level. **Clear chat** starts over.
 
 ## Your library
 

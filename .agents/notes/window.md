@@ -12,7 +12,7 @@ The interface is web code, but it should open and close like a desktop app, from
 menu, without a browser tab.
 
 ### Decision
-`main.py` starts uvicorn on a free local port and opens pywebview with the GTK backend
+`main.py` starts uvicorn on 127.0.0.1 (port 8765, or a free one) and opens pywebview with the GTK backend
 (WebKitGTK from the system). The venv is built on the system Python with system site
 packages so it can import `gi`. `install-desktop.sh` writes the menu entry. If GTK is
 missing, it falls back to a Chromium `--app` window, then to the default browser.
@@ -23,6 +23,11 @@ missing, it falls back to a Chromium `--app` window, then to the default browser
 - Electron: a second runtime and a much larger install for the same web interface.
 
 ### Consequences
+Any web page in a browser can reach a localhost port, so the server answers only requests
+whose Host is 127.0.0.1 or localhost and whose Origin, if any, is too (`local_only` in
+`app/server.py`). That blocks other sites from spending the key or reading the library,
+including by rebinding a domain to 127.0.0.1.
+
 WebKitGTK cannot show PDFs inline, so the reader draws pages with PDF.js
 (`app/static/pdfview.js`). Form controls are styled by hand because GTK's native theme
 ignores the page's dark colours.

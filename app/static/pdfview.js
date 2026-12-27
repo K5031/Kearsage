@@ -70,7 +70,8 @@
     try {
       const lib_ = await lib();
       const d = await lib_.getDocument(url).promise;
-      if (token !== loadToken) return;
+      if (token !== loadToken) { d.destroy(); return; }
+      doc?.destroy();
       doc = d;
       const first = await doc.getPage(1);
       const w = first.getViewport({ scale: 1 }).width;

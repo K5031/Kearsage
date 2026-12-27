@@ -10,34 +10,32 @@ from . import papers, store
 
 MODEL = "claude-opus-5-5"
 # Server-side refusal fallback: if a safety classifier declines, the API re-runs the
-# request on a fallback model inside the same call.
+# request on a fallback model inside the same call; on models without one it is a no-op.
 FALLBACK = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-MAX_PDF_BYTES = 30 * 1024 * 1024
+# Base64 adds a third, and the whole request must stay under 32 MB.
+MAX_PDF_BYTES = 22 * 1024 * 1024
 
 
 class NoKey(Exception):
     pass
 
 
+def key_source() -> str:
+    """'settings', 'environment' or '' when there is no key to use."""
+    if store.get_config().get("api_key"):
+        return "settings"
+    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        return "environment"
+    return ""
+
+
 def client():
-    key = store.get_config().get("api_key")
-    if key:
-        return anthropic.Anthropic(api_key=key)
-    has_env = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-    has_profile = (os.path.expanduser("~/.config/anthropic"), os.environ.get("ANTHROPIC_PROFILE"))
-    if not (has_env or os.path.isdir(has_profile[0]) or has_profile[1]):
+    source = key_source()
+    if not source:
         raise NoKey("No Anthropic API key yet. Add one in Settings.")
+    if source == "settings":
+        return anthropic.Anthropic(api_key=store.get_config()["api_key"])
     return anthropic.Anthropic()
-
-
-def _call(fn, **kw):
-    """Call with refusal fallbacks; if the account/API rejects that parameter, retry without it."""
-    try:
-        return fn(**kw, **FALLBACK)
-    except anthropic.BadRequestError as e:
-        if "fallback" in str(e).lower():
-            return fn(**kw)
-        raise
 
 
 LEVEL_ORDER = ["noob", "apprentice", "medium", "tuff", "god"]
@@ -84,7 +82,12 @@ def level_of(name):
     return name if name in LEVELS else "medium"
 
 
-GIST_SYSTEM = """You are Kearsage. Your job is to give someone the gist of a research paper fast so they can decide whether it's worth reading properly. You are NOT a replacement for the paper: point the reader to the exact sections, figures and tables worth their time.
+# One system prompt for the gist at every level and for chat, so they all share the cached
+# PDF: the cache key is the prefix (system, then the paper block), and anything that varies
+# comes after the paper, in the user turn.
+SYSTEM = """You are Kearsage. You help a reader decide whether a research paper is worth reading properly. You are NOT a replacement for the paper: point the reader to the exact sections, figures and tables worth their time. The user's message after the paper says what to write and for whom."""
+
+GIST_TASK = """Give me the gist of this paper at the {label} level.
 
 Write for {reader}
 
@@ -122,7 +125,7 @@ Bullet list: limitations, what's missing, what to be skeptical of.
 ## If you read it, read it like this
 A short reading path: which sections to read, which to skim, which to skip, and what to look for in each."""
 
-CHAT_SYSTEM = """You are Kearsage, helping a reader understand the attached research paper so they can decide whether to read it. Answer questions about the paper clearly and briefly, for {reader}
+CHAT_TASK = """For this conversation: answer my questions about the paper clearly and briefly, for {reader}
 
 Ground answers in the paper and cite where in it the answer comes from (section, figure, table, page). If the paper doesn't say, say so plainly, then (clearly labelled) give your general knowledge. Use Markdown. Use $...$ / $$...$$ for math, and when a picture helps you may include a ```mermaid diagram or a ```chart block (Chart.js v4 JSON config, numbers only from the paper)."""
 
@@ -150,16 +153,16 @@ def _paper_block(paper):
     return block
 
 
-def _stream(system, messages, effort, max_tokens=32000):
-    """Yield ('text', str) chunks, then ('done', full_text). Raises on API errors."""
+def _stream(messages, effort, max_tokens=32000):
+    """Yield ('status', str) and ('text', str) chunks. Raises on API errors."""
     c = client()
-    with _call(
-        c.beta.messages.stream,
+    with c.beta.messages.stream(
         model=MODEL,
         max_tokens=max_tokens,
-        system=system,
+        system=SYSTEM,
         messages=messages,
         output_config={"effort": effort},
+        **FALLBACK,
     ) as s:
         for ev in s:
             if ev.type == "content_block_start" and ev.content_block.type == "thinking":
@@ -176,33 +179,27 @@ def _stream(system, messages, effort, max_tokens=32000):
 def gist(paper, level):
     cfg = store.get_config()
     L = LEVELS[level_of(level)]
-    system = GIST_SYSTEM.format(
+    task = GIST_TASK.format(
+        label=L["label"],
         reader=L["reader"],
         diagram=L["diagram"],
         chart=L["chart"],
         equations=L["equations"],
         interests=", ".join(cfg["interests"]) or "not specified",
     )
-    msgs = [
-        {
-            "role": "user",
-            "content": [
-                _paper_block(paper),
-                {"type": "text", "text": f"Give me the gist of this paper at the {L['label']} level."},
-            ],
-        }
-    ]
-    yield from _stream(system, msgs, effort="high")
+    msgs = [{"role": "user", "content": [_paper_block(paper), {"type": "text", "text": task}]}]
+    yield from _stream(msgs, effort="high")
 
 
 def chat(paper, history, question, level):
     """history: earlier turns [{role, content}], oldest first. The paper rides on the first
     user turn so the cached prefix stays identical across questions."""
-    system = CHAT_SYSTEM.format(reader=LEVELS[level_of(level)]["reader"])
+    task = CHAT_TASK.format(reader=LEVELS[level_of(level)]["reader"])
     msgs = [{"role": m["role"], "content": m["content"]} for m in history]
     msgs.append({"role": "user", "content": question})
-    msgs[0] = {"role": "user", "content": [_paper_block(paper), {"type": "text", "text": msgs[0]["content"]}]}
-    yield from _stream(system, msgs, effort="medium", max_tokens=16000)
+    first = [_paper_block(paper), {"type": "text", "text": task}, {"type": "text", "text": msgs[0]["content"]}]
+    msgs[0] = {"role": "user", "content": first}
+    yield from _stream(msgs, effort="medium", max_tokens=16000)
 
 
 SCORE_SCHEMA = {
@@ -252,8 +249,8 @@ def score(feed_papers, on_progress=None):
         if on_progress:
             on_progress(f"AI triage: papers {i + 1}-{i + len(chunk)} of {len(feed_papers)}")
         listing = "\n\n".join(f"id: {p['id']}\ntitle: {p['title']}\nabstract: {p['abstract'][:1800]}" for p in chunk)
-        resp = _call(
-            c.beta.messages.create,
+        resp = c.beta.messages.create(
+            **FALLBACK,
             model=MODEL,
             max_tokens=16000,
             output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCORE_SCHEMA}},
@@ -323,8 +320,8 @@ def plain_titles(papers_, level, on_progress=None):
         if on_progress:
             on_progress(f"Simplifying titles {i + 1}-{i + len(chunk)} of {len(papers_)}")
         listing = "\n\n".join(f"id: {p['id']}\ntitle: {p['title']}\nabstract: {p['abstract'][:700]}" for p in chunk)
-        resp = _call(
-            c.beta.messages.create,
+        resp = c.beta.messages.create(
+            **FALLBACK,
             model=MODEL,
             max_tokens=8000,
             output_config={"effort": "low", "format": {"type": "json_schema", "schema": TITLE_SCHEMA}},

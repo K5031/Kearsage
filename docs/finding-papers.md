@@ -12,7 +12,8 @@ abstract and gives it:
 
 Citation counts from Semantic Scholar appear when that service answers; recent papers
 mostly have none. Papers already scored keep their scores, so searching again only pays
-for new ones. Without an API key you still get the papers, unscored.
+for new ones. Without an API key you still get the papers, unscored. If arXiv doesn't
+answer, your feed stays as it was.
 
 ## Plain titles
 

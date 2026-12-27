@@ -49,11 +49,13 @@ async function stream(path, opts, onEvent, signal) {
 
 function throttle(fn, ms) {
   let t = 0, pending = null;
-  return (...a) => {
+  const run = (...a) => {
     pending = a;
     if (t) return;
     t = setTimeout(() => { t = 0; fn(...pending); }, ms);
   };
+  run.cancel = () => { clearTimeout(t); t = 0; };
+  return run;
 }
 
 // ---------------- views
@@ -220,7 +222,7 @@ async function loadGist(regen = false) {
   const label = state.config.levels.find((l) => l.id === level)?.label;
   el.innerHTML = "";
   let text = "";
-  const draw = throttle(() => renderMarkdown(el, text, false), 250);
+  const draw = throttle(() => { if (!ctl.signal.aborted) renderMarkdown(el, text, false); }, 250);
   const setStatus = (s) => { status.classList.toggle("hidden", !s); status.innerHTML = s ? `<span class="spinner"></span>${esc(s)}` : ""; };
   setStatus(`Writing the ${label} explanation…`);
   try {
@@ -234,7 +236,8 @@ async function loadGist(regen = false) {
         if (ev.nokey) banner(ev.error, "warn", { label: "Open settings", fn: openSettings });
       } else if (ev.type === "done") {
         setStatus("");
-        setTimeout(() => renderMarkdown(el, text, true), 260); // after any pending throttled draw
+        draw.cancel();
+        renderMarkdown(el, text, true);
         if (!(p.gist_levels || []).includes(level)) (p.gist_levels = p.gist_levels || []).push(level);
         markGeneratedLevels();
       }
@@ -285,7 +288,7 @@ async function ask(q) {
       (ev) => {
         if (ev.type === "text") { text += ev.text; draw(); }
         else if (ev.type === "error") { body.innerHTML = `<div class="error-box">${esc(ev.error)}</div>`; if (ev.nokey) banner(ev.error, "warn", { label: "Open settings", fn: openSettings }); }
-        else if (ev.type === "done") setTimeout(() => renderMarkdown(body, text, true), 220);
+        else if (ev.type === "done") { draw.cancel(); renderMarkdown(body, text, true); }
       });
   } catch (err) { body.innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
   state.chatBusy = false;
@@ -443,7 +446,6 @@ async function pollDiscover() {
 (async () => {
   await loadConfig();
   await loadFeed();
-  ensurePlainTitles();
   const s = await api("/api/discover/status");
   if (s.running) pollDiscover();
 })();

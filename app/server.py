@@ -4,16 +4,32 @@ import json
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import anthropic
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from . import ai, papers, store
 
 app = FastAPI(title="Kearsage")
 STATIC = Path(__file__).parent / "static"
+
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}
+
+
+@app.middleware("http")
+async def local_only(request, call_next):
+    """Only this app's own window may talk to the server: a web page you visit can neither
+    call it (Origin) nor read from it by rebinding a domain to 127.0.0.1 (Host)."""
+    host = urlsplit("//" + request.headers.get("host", "")).hostname
+    origin = request.headers.get("origin")
+    if host not in LOCAL_HOSTS or (origin and urlsplit(origin).hostname not in LOCAL_HOSTS):
+        return PlainTextResponse("Forbidden", status_code=403)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -58,10 +74,9 @@ def _paper(pid):
 def get_config():
     cfg = store.get_config()
     key = cfg.pop("api_key")
-    import os
-
-    cfg["has_key"] = bool(key or os.environ.get("ANTHROPIC_API_KEY"))
-    cfg["key_hint"] = ("…" + key[-4:]) if key else ("from environment" if os.environ.get("ANTHROPIC_API_KEY") else "")
+    source = ai.key_source()
+    cfg["has_key"] = bool(source)
+    cfg["key_hint"] = ("…" + key[-4:]) if key else ("from environment" if source else "")
     cfg["levels"] = [{"id": k, "label": ai.LEVELS[k]["label"]} for k in ai.LEVEL_ORDER]
     return cfg
 
@@ -71,8 +86,6 @@ async def set_config(req: Request):
     body = await req.json()
     if "api_key" in body and not body["api_key"]:
         body.pop("api_key")  # blank field = keep existing key
-    if body.get("clear_key"):
-        body["api_key"] = ""
     if "level" in body:
         body["level"] = ai.level_of(body["level"])
     store.save_config(body)
@@ -207,7 +220,7 @@ async def chat(pid: str, req: Request):
                 yield {"type": "text", "text": val}
             else:
                 yield {"type": "status", "status": val}
-        store.save_chat(pid, history + [{"role": "user", "content": q}, {"role": "assistant", "content": "".join(buf)}])
+        store.append_chat(pid, [{"role": "user", "content": q}, {"role": "assistant", "content": "".join(buf)}])
         yield {"type": "done"}
 
     return sse(gen())
@@ -218,44 +231,46 @@ _job = {"running": False, "log": [], "error": None}
 
 
 def _run_discover(days):
-    _job.update(running=True, log=[], error=None)
     log = _job["log"].append
     try:
         cfg = store.get_config()
-        found = papers.discover(cfg["interests"], cfg["categories"], days=days, on_progress=log)
+        found, failed = papers.discover(cfg["interests"], cfg["categories"], days=days, on_progress=log)
         log(f"Found {len(found)} recent papers")
-        if found:
-            old = {p["id"]: p for p in store.get_feed()["papers"]}
-            # keep earlier AI scores so we only pay to triage genuinely new papers
-            for p in found:
-                if p["id"] in old and old[p["id"]].get("plain"):
-                    p["plain"] = old[p["id"]]["plain"]
-                if p["id"] in old and "importance" in old[p["id"]]:
-                    for k in ("relevance", "importance", "why", "tags"):
-                        p[k] = old[p["id"]].get(k)
-            log("Looking up citation counts (Semantic Scholar)…")
-            cites = papers.semantic_scholar([p["id"] for p in found])
-            for p in found:
-                p.update(cites.get(p["id"], {}))
-            todo = [p for p in found if "importance" not in p]
-            if todo:
-                try:
-                    scores = ai.score(todo, on_progress=log)
-                    for p in todo:
-                        p.update(scores.get(p["id"], {}))
-                except (ai.NoKey, anthropic.AuthenticationError):
-                    log("No valid API key: skipped AI importance/relevance scoring. Add a key in Settings.")
-                except Exception as e:  # noqa: BLE001 - never lose the feed over scoring
-                    log(f"AI scoring failed: {e}")
-            level = ai.level_of(cfg.get("level"))
-            need = [p for p in found if level not in p.get("plain", {})]
-            if need and cfg.get("plain_titles", True):
-                try:
-                    for pid, t in ai.plain_titles(need, level, on_progress=log).items():
-                        next(p for p in found if p["id"] == pid).setdefault("plain", {})[level] = t
-                except Exception as e:  # noqa: BLE001
-                    log(f"Couldn't simplify titles: {e}")
-        store.save_feed({"papers": found, "updated": time.time(), "days": days})
+        if failed and not found:
+            raise RuntimeError("arXiv didn't answer, so your feed was kept as it was. Try again in a minute.")
+        old = {p["id"]: p for p in store.get_feed()["papers"]}
+        ids = {p["id"] for p in found}
+        # Papers of topics arXiv failed on stay, with their scores, until a search answers for them.
+        found += [p for p in old.values() if p["id"] not in ids and set(p.get("matched", [])) & set(failed)]
+        _carry_over(found, old)
+        log("Looking up citation counts (Semantic Scholar)…")
+        cites = papers.semantic_scholar([p["id"] for p in found])
+        for p in found:
+            p.update(cites.get(p["id"], {}))
+        todo = [p for p in found if "importance" not in p]
+        if todo:
+            try:
+                scores = ai.score(todo, on_progress=log)
+                for p in todo:
+                    p.update(scores.get(p["id"], {}))
+            except (ai.NoKey, anthropic.AuthenticationError):
+                log("No valid API key: skipped AI importance/relevance scoring. Add a key in Settings.")
+            except Exception as e:  # noqa: BLE001 - never lose the feed over scoring
+                log(f"AI scoring failed: {e}")
+        level = ai.level_of(cfg.get("level"))
+        need = [p for p in found if level not in p.get("plain", {})]
+        if need and cfg.get("plain_titles", True):
+            try:
+                got = ai.plain_titles(need, level, on_progress=log)
+                for p in need:
+                    if p["id"] in got:
+                        p.setdefault("plain", {})[level] = got[p["id"]]
+            except Exception as e:  # noqa: BLE001
+                log(f"Couldn't simplify titles: {e}")
+        with store.feed_lock:
+            # titles written while this search ran are kept too
+            _carry_over(found, {p["id"]: p for p in store.get_feed()["papers"]})
+            store.save_feed({"papers": found, "updated": time.time(), "days": days})
         log("Done")
     except Exception as e:  # noqa: BLE001
         _job["error"] = str(e)
@@ -264,11 +279,24 @@ def _run_discover(days):
         _job["running"] = False
 
 
+def _carry_over(found, old):
+    """Keep earlier AI scores and plain titles, so only genuinely new papers are paid for."""
+    for p in found:
+        before = old.get(p["id"])
+        if not before:
+            continue
+        p["plain"] = {**before.get("plain", {}), **p.get("plain", {})}
+        if "importance" in before and "importance" not in p:
+            for k in ("relevance", "importance", "why", "tags"):
+                p[k] = before.get(k)
+
+
 @app.post("/api/discover")
 async def discover(req: Request):
     body = await req.json()
     if _job["running"]:
         return {"started": False}
+    _job.update(running=True, log=[], error=None)
     threading.Thread(target=_run_discover, args=(int(body.get("days", 14)),), daemon=True).start()
     return {"started": True}
 
@@ -278,29 +306,24 @@ def discover_status():
     return _job
 
 
-_titles_lock = threading.Lock()
-
-
 @app.post("/api/plain-titles")
 async def plain_titles(req: Request):
     """Simplify feed titles at a level (only the ones not done yet). Returns {id: title}."""
     level = ai.level_of((await req.json()).get("level"))
 
     def work():
-        with _titles_lock:
+        need = [p for p in store.get_feed()["papers"] if level not in p.get("plain", {})]
+        got = ai.plain_titles(need, level) if need else {}
+        with store.feed_lock:  # a Search may have saved a new feed meanwhile
             feed = store.get_feed()
-            need = [p for p in feed["papers"] if level not in p.get("plain", {})]
-            if need:
-                got = ai.plain_titles(need, level)
-                for p in feed["papers"]:
-                    if p["id"] in got:
-                        p.setdefault("plain", {})[level] = got[p["id"]]
+            for p in feed["papers"]:
+                if p["id"] in got:
+                    p.setdefault("plain", {})[level] = got[p["id"]]
+            if got:
                 store.save_feed(feed)
-            return {p["id"]: p["plain"][level] for p in feed["papers"] if level in p.get("plain", {})}
+        return {p["id"]: p["plain"][level] for p in feed["papers"] if level in p.get("plain", {})}
 
     try:
-        from starlette.concurrency import run_in_threadpool
-
         return {"level": level, "titles": await run_in_threadpool(work)}
     except ai.NoKey as e:
         raise HTTPException(401, str(e)) from e

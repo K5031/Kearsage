@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -18,6 +19,7 @@ ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/a
 ARXIV_ID = re.compile(r"(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})(v\d+)?", re.I)
 
 _last_arxiv_call = 0.0
+_arxiv_lock = threading.Lock()
 
 
 def _get(url, timeout=30, data=None, headers=None):
@@ -29,10 +31,11 @@ def _get(url, timeout=30, data=None, headers=None):
 def _arxiv_api(params: dict):
     """arXiv asks for ~3s between API calls."""
     global _last_arxiv_call
-    wait = 3 - (time.time() - _last_arxiv_call)
-    if wait > 0:
-        time.sleep(wait)
-    _last_arxiv_call = time.time()
+    with _arxiv_lock:
+        wait = 3 - (time.time() - _last_arxiv_call)
+        if wait > 0:
+            time.sleep(wait)
+        _last_arxiv_call = time.time()
     url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
     return _parse_atom(_get(url))
 
@@ -90,6 +93,8 @@ def arxiv_search_title(q: str):
 def ensure_pdf(paper: dict):
     path = store.PDFS / f"{store.safe_id(paper['id'])}.pdf"
     if not path.exists():
+        if not paper.get("pdf_url", "").startswith("https://arxiv.org/"):
+            raise RuntimeError("Only arXiv PDFs are downloaded")
         data = _get(paper["pdf_url"], timeout=120)
         if not data.startswith(b"%PDF"):
             raise RuntimeError("Download didn't return a PDF")
@@ -162,10 +167,12 @@ def semantic_scholar(ids):
 
 
 def discover(interests, categories, days=14, per_topic=25, on_progress=None):
-    """Recent arXiv papers matching any interest (optionally restricted to categories)."""
+    """Recent arXiv papers matching any interest (optionally restricted to categories),
+    and the interests arXiv failed to answer for."""
     since = (datetime.now(UTC) - timedelta(days=days)).date().isoformat()
     cat_q = " OR ".join(f"cat:{c}" for c in categories if c.strip())
     found = {}
+    failed = []
     for n, topic in enumerate(interests):
         topic = topic.strip()
         if not topic:
@@ -181,6 +188,7 @@ def discover(interests, categories, days=14, per_topic=25, on_progress=None):
                 {"search_query": q, "max_results": per_topic, "sortBy": "submittedDate", "sortOrder": "descending"}
             )
         except Exception as e:
+            failed.append(topic)
             if on_progress:
                 on_progress(f"arXiv error for “{topic}”: {e}")
             continue
@@ -195,4 +203,4 @@ def discover(interests, categories, days=14, per_topic=25, on_progress=None):
                 r"github\.com|gitlab\.com|huggingface\.co|code (is|will be) (publicly )?available", p["abstract"], re.I
             )
         )
-    return papers
+    return papers, failed

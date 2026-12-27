@@ -4,8 +4,6 @@ import json
 from types import SimpleNamespace
 
 import _setup  # noqa: F401
-import anthropic
-import httpx
 
 from app import ai
 
@@ -61,18 +59,53 @@ def test_score_clamps_to_one_to_ten() -> None:
     assert ai.score(feed(1))["p0"] == {"relevance": 1, "importance": 10, "why": "w", "tags": ["t"]}
 
 
-def test_call_retries_without_fallback_when_rejected() -> None:
-    seen = []
+def test_every_call_asks_for_the_refusal_fallback() -> None:
+    fake = FakeClient(lambda kw: ("end_turn", {"titles": []}))
+    ai.client = lambda: fake
+    ai.plain_titles(feed(1), "noob")
+    assert fake.calls[0]["fallbacks"] == "default"
 
-    def fn(**kw):
-        seen.append(kw)
-        if "fallbacks" in kw:
-            response = httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com"))
-            raise anthropic.BadRequestError("fallbacks is not supported", response=response, body=None)
-        return "ok"
 
-    assert ai._call(fn, model="m") == "ok"
-    assert "fallbacks" in seen[0] and seen[1] == {"model": "m"}
+class StreamClient:
+    """Records the requests of messages.stream and streams nothing."""
+
+    def __init__(self):
+        self.calls = []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(stream=self.stream))
+
+    def stream(self, **kw):
+        self.calls.append(kw)
+
+        class S:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def __iter__(self):
+                return iter(())
+
+            def get_final_message(self):
+                return SimpleNamespace(stop_reason="end_turn")
+
+        return S()
+
+
+def test_gist_levels_and_chat_share_the_cached_paper() -> None:
+    from app import store
+
+    store.PDFS.joinpath("c1.pdf").write_bytes(b"%PDF-1.4 tiny")
+    fake = StreamClient()
+    ai.client = lambda: fake
+    paper = {"id": "c1", "title": "C"}
+    list(ai.gist(paper, "noob"))
+    list(ai.gist(paper, "god"))
+    list(ai.chat(paper, [], "What is it?", "medium"))
+    prefixes = [(c["system"], c["messages"][0]["content"][0]) for c in fake.calls]
+    assert prefixes[0] == prefixes[1] == prefixes[2]
+    assert prefixes[0][1]["cache_control"]["ttl"] == "1h"
+    assert all(c["fallbacks"] == "default" for c in fake.calls)
 
 
 if __name__ == "__main__":
