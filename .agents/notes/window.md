@@ -14,7 +14,9 @@ menu, without a browser tab.
 ### Decision
 `main.py` starts uvicorn on 127.0.0.1 (port 8765, or a free one) and opens pywebview with the GTK backend
 (WebKitGTK from the system). The venv is built on the system Python with system site
-packages so it can import `gi`. `install-desktop.sh` writes the menu entry and icon as `io.github.k5031.kearsage`, the app ID `main.py` gives the window, so the taskbar groups the window under its pin. If GTK is
+packages so it can import `gi`. `install-desktop.sh` writes the menu entry and icon as
+`io.github.k5031.kearsage`, the app ID `main.py` gives the window, so the taskbar groups
+the window under its pin. If GTK is
 missing, it falls back to a Chromium `--app` window, then to the default browser.
 
 ### Alternatives considered
