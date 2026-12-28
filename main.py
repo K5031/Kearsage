@@ -19,6 +19,7 @@ import uvicorn
 
 ROOT = Path(__file__).resolve().parent
 ICON = ROOT / "app" / "static" / "icon.png"
+APP_ID = "io.github.k5031.kearsage"  # also the menu entry's file name (install-desktop.sh)
 
 
 def free_port(preferred=8765):
@@ -42,10 +43,10 @@ def start_server(port):
 
 
 def native_window(url):
-    try:  # lets the desktop match this window to kearsage.desktop (taskbar icon)
+    try:  # the window's app ID matches the menu entry, so the taskbar groups it under its pin
         from gi.repository import GLib
 
-        GLib.set_prgname("kearsage")
+        GLib.set_prgname(APP_ID)
         GLib.set_application_name("Kearsage")
     except Exception:  # noqa: BLE001
         pass
