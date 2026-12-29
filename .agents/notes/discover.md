@@ -32,9 +32,11 @@ shows.
 Discover has two lists, saved apart (`feed.json`, `classics.json`, `store.FEED_FILES`):
 - **New** (`papers.hf_daily`): Hugging Face Daily Papers for each day of the window,
   where people pick and upvote the notable new arXiv papers. The 150 most upvoted in the
-  window are kept. Importance is the upvote count, free. With a key, `ai.score` asks
-  Claude for relevance to the interests only, with a why line and tags, in parallel
-  batches of 30, once per paper. Best match sorts by relevance times the log of upvotes,
+  window are kept (the API is asked for up to 100 a day). Importance is the upvote count,
+  free. With a key, `ai.score` asks Claude for relevance to the interests only, with a
+  why line and tags, in parallel batches of 30, once per paper and set of interests
+  (`judged_for`); with no interests it is skipped. A failed batch is dropped and the
+  others are kept. Best match sorts by relevance times the log of upvotes,
   so relevance leads and attention breaks ties.
 - **Classics** (`papers.classics`): Semantic Scholar's bulk search for a topic and
   optional years, the 100 most cited, with influential citations beside them. No Claude

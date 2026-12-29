@@ -243,11 +243,18 @@ def _batches(items: list, size: int) -> list[list]:
 
 
 def _parallel(fn, batches: list[list]) -> dict:
-    """Run fn on each batch at the same time (they are independent) and merge the results."""
+    """Run fn on each batch at the same time (they are independent) and merge the results.
+    A failed batch is skipped so the others, already paid for, are kept; if all fail, its error is raised."""
     out: dict = {}
+    errors = []
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for got in pool.map(fn, batches):
-            out.update(got)
+        for future in [pool.submit(fn, b) for b in batches]:
+            try:
+                out.update(future.result())
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+    if errors and len(errors) == len(batches):
+        raise errors[0]
     return out
 
 

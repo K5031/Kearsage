@@ -12,7 +12,8 @@ arXiv papers each day, and keeps the 150 most upvoted.
 - **Upvotes**: how many people liked the paper. This is free and needs no API key.
 - **Relevance** (1–10): with an API key, Claude reads each abstract and judges how close
   it is to your interests (set in **⚙**), with a line on why and some tags. Each paper is
-  judged once, so searching again only pays for new ones.
+  judged once for your interests, so searching again only pays for new papers, or for all
+  of them after you change your interests. Without interests, relevance isn't judged.
 
 Hugging Face features mostly AI and machine learning work, so other fields get few papers
 here. If it doesn't answer, your list stays as it was.
@@ -34,7 +35,7 @@ sometimes says it is busy; Kearsage tries again a few times. A free Semantic Sch
 **Rewrite titles in plain words** replaces each title with one that says what the paper
 is about, at the level you pick under it (Noob to God). The real title stays underneath,
 and the Reader shows both. Each level's titles are written once: on Search, and the first
-time you pick a level. A 50-paper list costs about 10 cents per level. Turn the switch off
+time you pick a level, for the list you're looking at. A 50-paper list costs about 10 cents per level. Turn the switch off
 and Search skips them.
 
 ## Filter and sort

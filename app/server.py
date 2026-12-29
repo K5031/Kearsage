@@ -247,12 +247,16 @@ def _run_discover(params: dict):
             )
         log(f"Found {len(found)} papers")
         _carry_over(found, {p["id"]: p for p in store.get_feed(mode)["papers"]})
-        todo = [p for p in found if "relevance" not in p] if mode == "new" else []
-        if todo:
+        interests = cfg["interests"]
+        todo = [p for p in found if p.get("judged_for") != interests] if mode == "new" else []
+        if todo and not interests:
+            log("No interests in Settings, so relevance wasn't judged.")
+        elif todo:
             try:
                 scores = ai.score(todo, on_progress=log)
                 for p in todo:
-                    p.update(scores.get(p["id"], {}))
+                    if p["id"] in scores:
+                        p.update(scores[p["id"]], judged_for=interests)
             except (ai.NoKey, anthropic.AuthenticationError):
                 log("No valid API key: ranked by upvotes only. Add a key in Settings to judge relevance.")
             except Exception as e:  # noqa: BLE001 - never lose the list over scoring
@@ -290,7 +294,7 @@ def _carry_over(found, old):
             continue
         p["plain"] = {**before.get("plain", {}), **p.get("plain", {})}
         if "relevance" in before and "relevance" not in p:
-            for k in ("relevance", "why", "tags"):
+            for k in ("relevance", "why", "tags", "judged_for"):
                 p[k] = before.get(k)
 
 
@@ -300,8 +304,11 @@ def _mode(value) -> str:
     return value
 
 
-def _year(value):
-    return int(value) if str(value or "").strip() else None
+def _number(value, what: str):
+    try:
+        return int(value) if str(value if value is not None else "").strip() else None
+    except ValueError as e:
+        raise HTTPException(400, f"{what} must be a number") from e
 
 
 @app.post("/api/discover")
@@ -309,7 +316,7 @@ async def discover(req: Request):
     body = await req.json()
     mode = _mode(body.get("mode", "new"))
     if mode == "new":
-        params = {"mode": mode, "days": max(1, min(30, int(body.get("days", 7))))}
+        params = {"mode": mode, "days": max(1, min(30, _number(body.get("days", 7), "Days") or 7))}
     else:
         topic = (body.get("topic") or "").strip()
         if not topic:
@@ -317,8 +324,8 @@ async def discover(req: Request):
         params = {
             "mode": mode,
             "topic": topic,
-            "year_from": _year(body.get("year_from")),
-            "year_to": _year(body.get("year_to")),
+            "year_from": _number(body.get("year_from"), "From year"),
+            "year_to": _number(body.get("year_to"), "To year"),
         }
     if _job["running"]:
         return {"started": False}

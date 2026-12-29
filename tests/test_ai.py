@@ -66,6 +66,26 @@ def test_score_asks_for_relevance_only_and_clamps_it() -> None:
     assert "importance" not in str(schema) and "importance" not in fake.calls[0]["messages"][0]["content"]
 
 
+def test_a_failed_batch_keeps_the_batches_already_paid_for() -> None:
+    def reply(kw):
+        if "p0" in ids_in(kw):
+            raise RuntimeError("overloaded")
+        return "end_turn", {"titles": [{"id": i, "plain": "x"} for i in ids_in(kw)]}
+
+    ai.client = lambda: FakeClient(reply)
+    assert len(ai.plain_titles(feed(80), "noob")) == 40
+
+    def all_fail(kw):
+        raise RuntimeError("overloaded")
+
+    ai.client = lambda: FakeClient(all_fail)
+    try:
+        ai.plain_titles(feed(80), "noob")
+    except RuntimeError:
+        return
+    raise AssertionError("when every batch fails, the error must surface")
+
+
 def test_every_call_asks_for_the_refusal_fallback() -> None:
     fake = FakeClient(lambda kw: ("end_turn", {"titles": []}))
     ai.client = lambda: fake

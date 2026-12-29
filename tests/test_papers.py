@@ -37,7 +37,7 @@ def test_parse_atom() -> None:
     [p] = papers._parse_atom(ATOM_FEED)
     assert p["id"] == "2401.12345"
     assert p["title"] == "A Title Over Lines"
-    assert p["authors"] == ["Ada Lovelace"] and p["categories"] == ["cs.LG"]
+    assert p["authors"] == ["Ada Lovelace"]
     assert p["pdf_url"] == "https://arxiv.org/pdf/2401.12345"
 
 
@@ -58,7 +58,8 @@ def test_new_papers_are_the_most_upvoted_of_the_window() -> None:
     days = {}
 
     def get(url, **kw):
-        day = url.split("date=")[1]
+        day = url.split("date=")[1].split("&")[0]
+        assert "limit=100" in url
         days[day] = True
         first = len(days) == 1
         items = (
@@ -145,6 +146,21 @@ def test_classics_are_the_most_cited_and_mark_what_cannot_be_opened() -> None:
     papers._get = lambda url, headers=None, **kw: seen.append((url, headers or {})) or json.dumps(S2_REPLY).encode()
     papers.classics("rl")
     assert "year=" not in seen[-1][0] and "x-api-key" not in seen[-1][1]
+
+
+def test_classics_explain_other_errors_plainly() -> None:
+    import urllib.error
+
+    def bad(url, **kw):
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, None)
+
+    papers._get = bad
+    try:
+        papers.classics("rl", 2020, 2010)
+    except RuntimeError as e:
+        assert "Semantic Scholar" in str(e) and "HTTP" not in str(e)
+        return
+    raise AssertionError("should raise a plain error")
 
 
 def test_classics_retry_when_semantic_scholar_is_busy() -> None:

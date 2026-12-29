@@ -51,8 +51,9 @@ CLASSICS = {"mode": "classics", "topic": "rl", "year_from": 2015, "year_to": 202
 
 
 def test_new_search_keeps_earlier_relevance_and_titles() -> None:
-    store.save_feed({"papers": [{"id": "old", "relevance": 6, "why": "w", "tags": [], "plain": {"medium": "kept"}}]})
-    store.save_config({"level": "medium", "plain_titles": True})
+    store.save_config({"level": "medium", "plain_titles": True, "interests": ["llms"]})
+    old = {"id": "old", "relevance": 6, "why": "w", "tags": [], "judged_for": ["llms"], "plain": {"medium": "kept"}}
+    store.save_feed({"papers": [old]})
     papers.hf_daily = lambda days, on_progress=None: [
         {"id": "old", "title": "O", "upvotes": 9},
         {"id": "new", "title": "N", "upvotes": 4},
@@ -65,6 +66,37 @@ def test_new_search_keeps_earlier_relevance_and_titles() -> None:
     got = {p["id"]: p for p in store.get_feed()["papers"]}
     assert got["old"]["relevance"] == 6 and got["old"]["plain"] == {"medium": "kept"} and got["old"]["upvotes"] == 9
     assert got["new"]["relevance"] == 3 and got["new"]["plain"] == {"medium": "n"}
+
+
+def test_relevance_is_judged_again_when_interests_change() -> None:
+    store.save_config({"interests": ["robots"], "plain_titles": False})
+    store.save_feed({"papers": [{"id": "r", "relevance": 9, "why": "w", "tags": [], "judged_for": ["llms"]}]})
+    papers.hf_daily = lambda days, on_progress=None: [{"id": "r", "title": "R", "upvotes": 1}]
+    scored = []
+    ai.score = lambda todo, on_progress=None: scored.extend(p["id"] for p in todo) or {"r": {"relevance": 2}}
+    server._run_discover(NEW)
+    got = store.get_feed()["papers"][0]
+    assert scored == ["r"] and got["relevance"] == 2 and got["judged_for"] == ["robots"]
+    store.save_config({"interests": ["large language models"], "plain_titles": True})
+
+
+def test_no_interests_means_no_paid_scoring() -> None:
+    store.save_config({"interests": [], "plain_titles": False})
+    store.save_feed({"papers": []})
+    papers.hf_daily = lambda days, on_progress=None: [{"id": "q", "title": "Q", "upvotes": 1}]
+
+    def boom(*a, **k):
+        raise AssertionError("nothing to judge relevance against")
+
+    ai.score = boom
+    server._run_discover(NEW)
+    assert store.get_feed()["papers"][0]["id"] == "q" and any("interests" in x for x in server._job["log"])
+    store.save_config({"interests": ["large language models"], "plain_titles": True})
+
+
+def test_bad_numbers_are_a_400() -> None:
+    assert api.post("/api/discover", json={"mode": "new", "days": "lots"}).status_code == 400
+    assert api.post("/api/discover", json={**CLASSICS, "year_from": "soon"}).status_code == 400
 
 
 def test_new_search_without_a_key_still_lists_papers() -> None:

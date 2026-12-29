@@ -379,7 +379,7 @@ function renderFeed() {
     match: (p) => (p.relevance || 0) * Math.log10((p.upvotes || 0) + 10),
     upvotes: (p) => p.upvotes || 0, relevance: (p) => p.relevance || 0,
     citations: (p) => p.citations || 0, influential: (p) => p.influential || 0,
-    date: (p) => p.published, oldest: (p) => -(+p.published || 0),
+    date: (p) => p.published, oldest: (p) => -(+p.published || Infinity),
   }[$("#f-sort").value] || ((p) => 0);
   list.sort((a, b) => (key(b) > key(a) ? 1 : key(b) < key(a) ? -1 : 0));
   $("#feed-count").textContent = state.feed.length ? `${list.length} of ${state.feed.length} papers` : "";
@@ -463,16 +463,15 @@ async function ensurePlainTitles() {
   if (!plainOn() || !state.config.has_key || titlesBusy === level) return;
   if (!state.feed.some((p) => !p.plain?.[level])) return;
   titlesBusy = level;
-  const note = $("#feed-updated"), was = note.textContent;
+  const note = $("#feed-updated"), was = note.textContent, mode = state.mode;
   note.innerHTML = `<span class="spinner"></span>Simplifying titles…`;
   try {
-    const mode = state.mode;
     const res = await api("/api/plain-titles", { method: "POST", body: JSON.stringify({ level, mode }) });
     if (mode !== state.mode) return;
     state.feed.forEach((p) => { if (res.titles[p.id]) (p.plain = p.plain || {})[res.level] = res.titles[p.id]; });
     if (res.level === state.level) renderFeed();
   } catch (err) { banner(`Couldn't simplify titles: ${err.message}`); }
-  finally { titlesBusy = null; note.textContent = was; }
+  finally { titlesBusy = null; if (mode === state.mode) note.textContent = was; }
 }
 
 async function pollDiscover(mode = state.mode) {

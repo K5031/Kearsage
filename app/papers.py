@@ -63,8 +63,6 @@ def _parse_atom(xml_bytes):
                 "abstract": _clean(e.findtext("a:summary", "", ATOM)),
                 "authors": [_clean(a.findtext("a:name", "", ATOM)) for a in e.findall("a:author", ATOM)],
                 "published": e.findtext("a:published", "", ATOM)[:10],
-                "categories": [c.get("term") for c in e.findall("a:category", ATOM)],
-                "comment": _clean(e.findtext("arxiv:comment", "", ATOM)),
                 "url": f"https://arxiv.org/abs/{aid}",
                 "pdf_url": f"https://arxiv.org/pdf/{aid}",
             }
@@ -128,7 +126,6 @@ def import_local_pdf(name: str, data: bytes):
         "abstract": abstract,
         "authors": [],
         "published": datetime.now().date().isoformat(),
-        "categories": [],
         "url": None,
         "pdf_url": None,
     }
@@ -153,7 +150,7 @@ def hf_daily(days: int, limit: int = 150, on_progress=None) -> list[dict]:
         if on_progress:
             on_progress(f"Reading Hugging Face Daily Papers for {day}")
         try:
-            items = json.loads(_get(f"https://huggingface.co/api/daily_papers?date={day}", timeout=20))
+            items = json.loads(_get(f"https://huggingface.co/api/daily_papers?date={day}&limit=100", timeout=20))
         except Exception as e:  # noqa: BLE001 - one missing day shouldn't lose the rest
             if on_progress:
                 on_progress(f"Hugging Face error for {day}: {e}")
@@ -197,12 +194,14 @@ def classics(topic: str, year_from=None, year_to=None, limit: int = 100, api_key
             rows = json.loads(_get(url, headers=headers, timeout=30)).get("data") or []
             break
         except urllib.error.HTTPError as e:
-            if e.code != 429 or attempt == 3:
-                if e.code == 429:
-                    raise RuntimeError(
-                        "Semantic Scholar is busy. Try again in a minute, or add a free Semantic Scholar key in Settings."
-                    ) from e
-                raise
+            if e.code != 429:
+                raise RuntimeError(
+                    f"Semantic Scholar couldn't run that search ({e.code}). Check the topic and years."
+                ) from e
+            if attempt == 3:
+                raise RuntimeError(
+                    "Semantic Scholar is busy. Try again in a minute, or add a free Semantic Scholar key in Settings."
+                ) from e
             if on_progress:
                 on_progress("Semantic Scholar is busy; trying again…")
             time.sleep(2 * 2**attempt)
