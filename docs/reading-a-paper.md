@@ -3,8 +3,8 @@
 ## Open one
 
 Paste an arXiv link or ID into the box at the top and click **Open**, or type a title and
-pick from the matches. **Upload** opens a PDF from your computer. From Discover, click
-**Get the gist** on a paper.
+pick from the matches. **Upload** opens a PDF from your computer. From Discover, click a
+paper's title.
 
 The Reader shows the PDF on one side and the explanation on the other. **Hide PDF** gives
 the explanation the whole width; **−**, **+** and the percentage zoom the PDF.

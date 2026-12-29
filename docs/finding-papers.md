@@ -2,6 +2,7 @@
 
 **Discover** has two lists. Switch between them with **New** and **Classics** at the top
 of the sidebar. Each keeps its own papers until you search it again.
+Click a paper's title to open it in the Reader.
 
 ## New: what people are reading now
 

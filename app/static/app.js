@@ -400,13 +400,14 @@ function renderFeed() {
   const canOpen = (p) => mode === "new" || p.openable;
   el.innerHTML = list.slice(0, 200).map((p) => `
     <article class="card" data-id="${esc(p.id)}">
-      ${plainTitle(p) ? `<h3>${esc(plainTitle(p))}</h3><div class="orig-title">${esc(p.title)}</div>` : `<h3>${esc(p.title)}</h3>`}
+      <h3>${canOpen(p) ? `<button class="title">${esc(plainTitle(p) || p.title)}</button>` : esc(plainTitle(p) || p.title)}</h3>
+      ${plainTitle(p) ? `<div class="orig-title">${esc(p.title)}</div>` : ""}
       <div class="meta">${meta(p)}</div>
       ${p.why ? `<p class="why">${esc(p.why)}</p>` : ""}
       ${p.abstract ? `<details><summary>Abstract</summary><p class="small">${esc(p.abstract)}</p></details>` : ""}
       <div class="card-actions">
         ${canOpen(p)
-          ? `<button class="gist">Get the gist</button><button class="save" ${p.in_library ? "disabled" : ""}>${p.in_library ? "Saved" : "Save"}</button>`
+          ? `<button class="save" ${p.in_library ? "disabled" : ""}>${p.in_library ? "Saved" : "Save"}</button>`
           : `<span class="muted small">Not on arXiv, so it can't be opened here</span>`}
         <a href="${esc(p.url)}" target="_blank" rel="noopener">${p.url?.includes("arxiv.org") ? "arXiv" : "Semantic Scholar"}</a>
         ${(p.tags || []).length ? `<span class="tag">${(p.tags || []).map(esc).join(", ")}</span>` : ""}
@@ -414,8 +415,8 @@ function renderFeed() {
     </article>`).join("");
   $$(".card").forEach((c) => {
     const p = state.feed.find((x) => x.id === c.dataset.id);
-    if (!$(".gist", c)) return;
-    $(".gist", c).onclick = () => openPaper({ query: p.id, paper: p });
+    if (!$(".title", c)) return;
+    $(".title", c).onclick = () => openPaper({ query: p.id, paper: p });
     $(".save", c).onclick = async (e) => { await api("/api/save", { method: "POST", body: JSON.stringify({ paper: p }) }); p.in_library = true; e.target.textContent = "Saved"; e.target.disabled = true; };
   });
 }
