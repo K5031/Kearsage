@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import anthropic
 
@@ -212,11 +213,10 @@ SCORE_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "relevance", "importance", "why", "tags"],
+                "required": ["id", "relevance", "why", "tags"],
                 "properties": {
                     "id": {"type": "string"},
                     "relevance": {"type": "integer"},
-                    "importance": {"type": "integer"},
                     "why": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                 },
@@ -225,12 +225,11 @@ SCORE_SCHEMA = {
     },
 }
 
-SCORE_PROMPT = """Triage these new arXiv papers for a reader interested in: {interests}.
+SCORE_PROMPT = """These new papers are already ones people are paying attention to. Judge each for a reader interested in: {interests}.
 
 For each paper give:
-- relevance (1-10): how closely it matches the reader's interests.
-- importance (1-10): your estimate of likely significance to the field from the abstract alone: novelty of the idea, generality, strength/scale of evidence, and whether it changes how people would work. 5 = typical solid paper, 8+ = likely to be widely discussed, 10 = landmark. Be calibrated and stingy; most papers are 3-6.
-- why: ONE plain-English sentence (max 25 words) on what's new and why it might matter. No hype.
+- relevance (1-10): how closely it matches the reader's interests. 10 = squarely on one of them, 5 = related field, 1 = unrelated.
+- why: ONE plain-English sentence (max 25 words) on what's new and why this reader might care. No hype.
 - tags: 1-3 short topic tags.
 
 Return every paper by its id.
@@ -239,15 +238,36 @@ Papers:
 {papers}"""
 
 
+def _batches(items: list, size: int) -> list[list]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def _parallel(fn, batches: list[list]) -> dict:
+    """Run fn on each batch at the same time (they are independent) and merge the results."""
+    out: dict = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for got in pool.map(fn, batches):
+            out.update(got)
+    return out
+
+
+def _json_reply(resp, key: str) -> list[dict]:
+    if resp.stop_reason == "refusal":
+        return []
+    try:
+        return json.loads("".join(b.text for b in resp.content if b.type == "text"))[key]
+    except (json.JSONDecodeError, KeyError):
+        return []
+
+
 def score(feed_papers, on_progress=None):
+    """Relevance to the user's interests, a why line and tags: {paper_id: {...}}."""
     cfg = store.get_config()
     c = client()
-    out = {}
-    batch = 30
-    for i in range(0, len(feed_papers), batch):
-        chunk = feed_papers[i : i + batch]
-        if on_progress:
-            on_progress(f"AI triage: papers {i + 1}-{i + len(chunk)} of {len(feed_papers)}")
+    if on_progress:
+        on_progress(f"Judging relevance of {len(feed_papers)} papers")
+
+    def one(chunk):
         listing = "\n\n".join(f"id: {p['id']}\ntitle: {p['title']}\nabstract: {p['abstract'][:1800]}" for p in chunk)
         resp = c.beta.messages.create(
             **FALLBACK,
@@ -258,20 +278,12 @@ def score(feed_papers, on_progress=None):
                 {"role": "user", "content": SCORE_PROMPT.format(interests=", ".join(cfg["interests"]), papers=listing)}
             ],
         )
-        if resp.stop_reason == "refusal":
-            continue
-        text = "".join(b.text for b in resp.content if b.type == "text")
-        try:
-            for r in json.loads(text)["papers"]:
-                out[r["id"]] = {
-                    "relevance": max(1, min(10, r["relevance"])),
-                    "importance": max(1, min(10, r["importance"])),
-                    "why": r["why"],
-                    "tags": r["tags"],
-                }
-        except (json.JSONDecodeError, KeyError):
-            continue
-    return out
+        return {
+            r["id"]: {"relevance": max(1, min(10, r["relevance"])), "why": r["why"], "tags": r["tags"]}
+            for r in _json_reply(resp, "papers")
+        }
+
+    return _parallel(one, _batches(feed_papers, 30))
 
 
 TITLE_STYLE = {
@@ -313,12 +325,10 @@ def plain_titles(papers_, level, on_progress=None):
     """Return {paper_id: simplified title} at the given level."""
     level = level_of(level)
     c = client()
-    out = {}
-    batch = 40
-    for i in range(0, len(papers_), batch):
-        chunk = papers_[i : i + batch]
-        if on_progress:
-            on_progress(f"Simplifying titles {i + 1}-{i + len(chunk)} of {len(papers_)}")
+    if on_progress:
+        on_progress(f"Simplifying {len(papers_)} titles")
+
+    def one(chunk):
         listing = "\n\n".join(f"id: {p['id']}\ntitle: {p['title']}\nabstract: {p['abstract'][:700]}" for p in chunk)
         resp = c.beta.messages.create(
             **FALLBACK,
@@ -327,12 +337,6 @@ def plain_titles(papers_, level, on_progress=None):
             output_config={"effort": "low", "format": {"type": "json_schema", "schema": TITLE_SCHEMA}},
             messages=[{"role": "user", "content": TITLE_PROMPT.format(style=TITLE_STYLE[level], papers=listing)}],
         )
-        if resp.stop_reason == "refusal":
-            continue
-        try:
-            for r in json.loads("".join(b.text for b in resp.content if b.type == "text"))["titles"]:
-                if r["plain"].strip():
-                    out[r["id"]] = r["plain"].strip().rstrip(".")
-        except (json.JSONDecodeError, KeyError):
-            continue
-    return out
+        return {r["id"]: r["plain"].strip().rstrip(".") for r in _json_reply(resp, "titles") if r["plain"].strip()}
+
+    return _parallel(one, _batches(papers_, 40))

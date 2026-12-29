@@ -18,9 +18,10 @@ Click **⚙** at the top right.
 
 - **Anthropic API key**: needed for explanations, questions, scoring and plain titles.
   You can also set `ANTHROPIC_API_KEY` instead. Leave the field blank to keep a saved key.
-- **Your interests**: one per line. Discover searches for these and judges relevance by
-  them.
-- **arXiv categories**: comma-separated, such as `cs.LG, cs.CV`. Leave empty for all.
+- **Your interests**: one per line. Claude judges how relevant each new paper in Discover
+  is to these.
+- **Semantic Scholar API key**: optional and free. Classics searches fail less often with
+  one.
 - **Default explanation level**: Noob, Apprentice, Medium, Tuff or God.
 
 Everything (settings, papers, explanations, chats) stays on your computer in `data/`.

@@ -1,10 +1,12 @@
-"""Finding and fetching papers: arXiv (search + PDFs), Semantic Scholar (citations), local PDFs."""
+"""Finding and fetching papers: arXiv (opening + PDFs), Hugging Face Daily Papers (New),
+Semantic Scholar (Classics), local PDFs."""
 
 import hashlib
 import json
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -137,70 +139,91 @@ def pdf_text(path):
     return "\n\n".join(f"[page {i + 1}]\n{p.extract_text() or ''}" for i, p in enumerate(r.pages))
 
 
-def semantic_scholar(ids):
-    """Best-effort citation counts. Free tier rate-limits hard, so failure is fine."""
-    out = {}
-    for i in range(0, len(ids), 100):
-        chunk = ids[i : i + 100]
-        body = json.dumps({"ids": [f"ARXIV:{a}" for a in chunk]}).encode()
-        for _attempt in range(2):
-            try:
-                res = json.loads(
-                    _get(
-                        "https://api.semanticscholar.org/graph/v1/paper/batch?fields=citationCount,influentialCitationCount,venue",
-                        data=body,
-                        headers={"Content-Type": "application/json"},
-                        timeout=20,
-                    )
-                )
-                for aid, r in zip(chunk, res, strict=True):
-                    if r:
-                        out[aid] = {
-                            "citations": r.get("citationCount"),
-                            "influential": r.get("influentialCitationCount"),
-                            "venue": r.get("venue") or "",
-                        }
-                break
-            except Exception:
-                time.sleep(2)
-    return out
+def _arxiv_links(aid: str) -> dict:
+    return {"url": f"https://arxiv.org/abs/{aid}", "pdf_url": f"https://arxiv.org/pdf/{aid}"}
 
 
-def discover(interests, categories, days=14, per_topic=25, on_progress=None):
-    """Recent arXiv papers matching any interest (optionally restricted to categories),
-    and the interests arXiv failed to answer for."""
-    since = (datetime.now(UTC) - timedelta(days=days)).date().isoformat()
-    cat_q = " OR ".join(f"cat:{c}" for c in categories if c.strip())
-    found = {}
-    failed = []
-    for n, topic in enumerate(interests):
-        topic = topic.strip()
-        if not topic:
-            continue
+def hf_daily(days: int, limit: int = 150, on_progress=None) -> list[dict]:
+    """The most upvoted of the papers people put on Hugging Face Daily Papers in the last days."""
+    today = datetime.now(UTC).date()
+    found: dict[str, dict] = {}
+    answered = 0
+    for n in range(days):
+        day = (today - timedelta(days=n)).isoformat()
         if on_progress:
-            on_progress(f"Searching arXiv for “{topic}” ({n + 1}/{len(interests)})")
-        words = topic.replace('"', "")
-        q = f'(ti:"{words}" OR abs:"{words}")'
-        if cat_q:
-            q += f" AND ({cat_q})"
+            on_progress(f"Reading Hugging Face Daily Papers for {day}")
         try:
-            res = _arxiv_api(
-                {"search_query": q, "max_results": per_topic, "sortBy": "submittedDate", "sortOrder": "descending"}
-            )
-        except Exception as e:
-            failed.append(topic)
+            items = json.loads(_get(f"https://huggingface.co/api/daily_papers?date={day}", timeout=20))
+        except Exception as e:  # noqa: BLE001 - one missing day shouldn't lose the rest
             if on_progress:
-                on_progress(f"arXiv error for “{topic}”: {e}")
+                on_progress(f"Hugging Face error for {day}: {e}")
             continue
-        for p in res:
-            if p["published"] >= since:
-                entry = found.setdefault(p["id"], p)
-                entry["matched"] = sorted(set(entry.get("matched", [])) | {topic})
-    papers = list(found.values())
-    for p in papers:
-        p["has_code"] = bool(
-            re.search(
-                r"github\.com|gitlab\.com|huggingface\.co|code (is|will be) (publicly )?available", p["abstract"], re.I
-            )
-        )
-    return papers, failed
+        answered += 1
+        for item in items:
+            p = item.get("paper") or {}
+            if not p.get("id") or p["id"] in found:
+                continue
+            found[p["id"]] = {
+                "id": p["id"],
+                "source": "huggingface",
+                "title": _clean(p.get("title")),
+                "abstract": _clean(p.get("summary")),
+                "authors": [a.get("name", "") for a in p.get("authors", [])],
+                "published": (p.get("publishedAt") or day)[:10],
+                "upvotes": p.get("upvotes") or 0,
+                "github": p.get("githubRepo") or "",
+                "has_code": bool(p.get("githubRepo")),
+                **_arxiv_links(p["id"]),
+            }
+    if days and not answered:
+        raise RuntimeError("Hugging Face didn't answer, so your list was kept as it was. Try again in a minute.")
+    return sorted(found.values(), key=lambda p: p["upvotes"], reverse=True)[:limit]
+
+
+S2_FIELDS = "title,abstract,year,citationCount,influentialCitationCount,externalIds,authors,venue"
+
+
+def classics(topic: str, year_from=None, year_to=None, limit: int = 100, api_key: str = "", on_progress=None):
+    """The most cited papers on a topic, from Semantic Scholar's bulk search."""
+    params = {"query": topic, "sort": "citationCount:desc", "fields": S2_FIELDS}
+    if year_from or year_to:
+        params["year"] = f"{year_from or ''}-{year_to or ''}"
+    url = "https://api.semanticscholar.org/graph/v1/paper/search/bulk?" + urllib.parse.urlencode(params)
+    headers = {"x-api-key": api_key} if api_key else {}
+    for attempt in range(4):
+        if on_progress:
+            on_progress(f"Asking Semantic Scholar for the most cited papers on “{topic}”")
+        try:
+            rows = json.loads(_get(url, headers=headers, timeout=30)).get("data") or []
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == 3:
+                if e.code == 429:
+                    raise RuntimeError(
+                        "Semantic Scholar is busy. Try again in a minute, or add a free Semantic Scholar key in Settings."
+                    ) from e
+                raise
+            if on_progress:
+                on_progress("Semantic Scholar is busy; trying again…")
+            time.sleep(2 * 2**attempt)
+    out = []
+    for r in rows[:limit]:
+        aid = (r.get("externalIds") or {}).get("ArXiv")
+        paper = {
+            "id": aid or f"s2:{r['paperId']}",
+            "source": "semanticscholar",
+            "title": _clean(r.get("title")),
+            "abstract": _clean(r.get("abstract")),
+            "authors": [a.get("name", "") for a in r.get("authors") or []],
+            "published": str(r.get("year") or ""),
+            "citations": r.get("citationCount") or 0,
+            "influential": r.get("influentialCitationCount") or 0,
+            "venue": r.get("venue") or "",
+            "openable": bool(aid),
+        }
+        if aid:
+            paper.update(_arxiv_links(aid))
+        else:
+            paper.update(url=f"https://www.semanticscholar.org/paper/{r['paperId']}", pdf_url=None)
+        out.append(paper)
+    return out

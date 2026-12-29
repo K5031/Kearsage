@@ -1,4 +1,4 @@
-"""arXiv IDs and feed parsing, merging discovery results, citation lookups. No network."""
+"""arXiv IDs and feed parsing, the New and Classics lists. No network."""
 
 import json
 from datetime import UTC, datetime
@@ -41,24 +41,137 @@ def test_parse_atom() -> None:
     assert p["pdf_url"] == "https://arxiv.org/pdf/2401.12345"
 
 
-def test_discover_merges_topics_and_drops_old_papers() -> None:
-    new = papers._parse_atom(ATOM_FEED)[0]
-    old = dict(new, id="1001.00001", published="2010-01-01", abstract="nothing")
-    papers._arxiv_api = lambda params: [dict(new), dict(old)]
-    found, failed = papers.discover(["topic a", "topic b"], ["cs.LG"], days=7)
-    assert [p["id"] for p in found] == ["2401.12345"] and failed == []
-    assert found[0]["matched"] == ["topic a", "topic b"]
-    assert found[0]["has_code"] is True
+def hf_item(aid: str, upvotes: int, repo: str | None = None) -> dict:
+    paper = {
+        "id": aid,
+        "title": f"T {aid}",
+        "summary": " An  abstract. ",
+        "authors": [{"name": "Ada"}],
+        "publishedAt": f"{TODAY}T00:00:00.000Z",
+        "upvotes": upvotes,
+        "githubRepo": repo,
+    }
+    return {"paper": paper}
 
 
-def test_discover_reports_topics_arxiv_failed_on() -> None:
-    def flaky(params):
-        if "broken" in params["search_query"]:
-            raise OSError("503")
-        return []
+def test_new_papers_are_the_most_upvoted_of_the_window() -> None:
+    days = {}
 
-    papers._arxiv_api = flaky
-    assert papers.discover(["fine", "broken"], [], days=7) == ([], ["broken"])
+    def get(url, **kw):
+        day = url.split("date=")[1]
+        days[day] = True
+        first = len(days) == 1
+        items = (
+            [hf_item("2612.1", 5), hf_item("2612.2", 50, "https://github.com/x/y")]
+            if first
+            else [hf_item("2612.2", 50), hf_item("2612.3", 20)]
+        )
+        return json.dumps(items).encode()
+
+    papers._get = get
+    found = papers.hf_daily(2, limit=2)
+    assert len(days) == 2 and TODAY in days
+    assert [p["id"] for p in found] == ["2612.2", "2612.3"]
+    top = found[0]
+    assert top["upvotes"] == 50 and top["has_code"] and top["abstract"] == "An abstract."
+    assert top["authors"] == ["Ada"] and top["pdf_url"] == "https://arxiv.org/pdf/2612.2"
+
+
+def test_new_papers_survive_a_failed_day_but_not_all_failing() -> None:
+    def some_fail(url, **kw):
+        if TODAY in url:
+            raise OSError("down")
+        return json.dumps([hf_item("2612.9", 3)]).encode()
+
+    papers._get = some_fail
+    assert [p["id"] for p in papers.hf_daily(2)] == ["2612.9"]
+
+    def all_fail(url, **kw):
+        raise OSError("down")
+
+    papers._get = all_fail
+    try:
+        papers.hf_daily(2)
+    except RuntimeError:
+        return
+    raise AssertionError("a search where every day failed must raise")
+
+
+S2_REPLY = {
+    "data": [
+        {
+            "paperId": "p1",
+            "externalIds": {"ArXiv": "1706.03762"},
+            "title": "Attention Is All You Need",
+            "abstract": "Transformers.",
+            "year": 2017,
+            "citationCount": 100000,
+            "influentialCitationCount": 9000,
+            "authors": [{"name": "Vaswani"}],
+            "venue": "NeurIPS",
+        },
+        {
+            "paperId": "p2",
+            "externalIds": {},
+            "title": "Old Classic",
+            "abstract": None,
+            "year": 1986,
+            "citationCount": 50000,
+            "influentialCitationCount": 2000,
+            "authors": [],
+            "venue": "",
+        },
+    ]
+}
+
+
+def test_classics_are_the_most_cited_and_mark_what_cannot_be_opened() -> None:
+    seen = []
+
+    def get(url, headers=None, **kw):
+        seen.append((url, headers or {}))
+        return json.dumps(S2_REPLY).encode()
+
+    papers._get = get
+    found = papers.classics("transformers", 2015, 2020, api_key="s2-key")
+    url, headers = seen[0]
+    assert "query=transformers" in url and "year=2015-2020" in url and "citationCount%3Adesc" in url
+    assert headers.get("x-api-key") == "s2-key"
+    first, second = found
+    assert first["id"] == "1706.03762" and first["openable"] and first["citations"] == 100000
+    assert first["influential"] == 9000 and first["published"] == "2017"
+    assert second["id"] == "s2:p2" and not second["openable"] and second["abstract"] == ""
+    assert second["url"] == "https://www.semanticscholar.org/paper/p2"
+    papers._get = lambda url, headers=None, **kw: seen.append((url, headers or {})) or json.dumps(S2_REPLY).encode()
+    papers.classics("rl")
+    assert "year=" not in seen[-1][0] and "x-api-key" not in seen[-1][1]
+
+
+def test_classics_retry_when_semantic_scholar_is_busy() -> None:
+    import urllib.error
+
+    tries, waits = [], []
+    papers.time.sleep = waits.append
+
+    def busy_twice(url, **kw):
+        tries.append(url)
+        if len(tries) <= 2:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        return json.dumps(S2_REPLY).encode()
+
+    papers._get = busy_twice
+    assert len(papers.classics("rl")) == 2 and len(waits) == 2
+
+    def always_busy(url, **kw):
+        raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+
+    papers._get = always_busy
+    try:
+        papers.classics("rl")
+    except RuntimeError as e:
+        assert "busy" in str(e)
+        return
+    raise AssertionError("should give up with a clear error")
 
 
 def test_only_arxiv_pdfs_are_downloaded() -> None:
@@ -68,13 +181,6 @@ def test_only_arxiv_pdfs_are_downloaded() -> None:
         except RuntimeError:
             continue
         raise AssertionError(f"downloaded {url}")
-
-
-def test_semantic_scholar_skips_unknown_papers() -> None:
-    reply = [{"citationCount": 5, "influentialCitationCount": 1, "venue": "NeurIPS"}, None]
-    papers._get = lambda *a, **k: json.dumps(reply).encode()
-    got = papers.semantic_scholar(["2401.1", "2401.2"])
-    assert got == {"2401.1": {"citations": 5, "influential": 1, "venue": "NeurIPS"}}
 
 
 if __name__ == "__main__":

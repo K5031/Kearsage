@@ -33,17 +33,32 @@
 <!-- DISCOVER -->
 <main id="view-discover" class="view active">
   <aside class="filters">
-    <h3>Find new papers</h3>
-    <div class="row">
-      <select id="d-days">
-        <option value="3">Last 3 days</option>
-        <option value="7">Last 7 days</option>
-        <option value="14" selected>Last 14 days</option>
-        <option value="30">Last 30 days</option>
-      </select>
-      <button id="d-run" class="primary">Search</button>
+    <div class="modes" id="d-modes">
+      <button data-mode="new" class="active" title="New papers people are upvoting on Hugging Face">New</button>
+      <button data-mode="classics" title="The most cited papers on a topic">Classics</button>
     </div>
-    <p class="muted small" id="d-interests"></p>
+    <div class="only-new">
+      <p class="muted small">New papers people are reading, from Hugging Face Daily Papers, ranked by upvotes.</p>
+      <label>From the last
+        <select id="d-days">
+          <option value="1">day</option>
+          <option value="3">3 days</option>
+          <option value="7" selected>7 days</option>
+          <option value="14">14 days</option>
+          <option value="30">30 days</option>
+        </select>
+      </label>
+      <p class="muted small" id="d-interests"></p>
+    </div>
+    <div class="only-classics hidden">
+      <p class="muted small">The most cited papers on a topic, from Semantic Scholar.</p>
+      <label>Topic <input id="d-topic" placeholder="e.g. reinforcement learning" autocomplete="off"></label>
+      <div class="row years">
+        <label>From year <input id="d-from" type="number" min="1900" max="2100" placeholder="any"></label>
+        <label>To year <input id="d-to" type="number" min="1900" max="2100" placeholder="any"></label>
+      </div>
+    </div>
+    <button id="d-run" class="primary">Search</button>
     <div id="d-log" class="log small"></div>
 
     <h3>Titles</h3>
@@ -52,25 +67,22 @@
 
     <h3>Filter</h3>
     <label>Search <input id="f-text" placeholder="words in title/abstract"></label>
-    <label>Min importance <span id="f-imp-v">1</span><input type="range" id="f-imp" min="1" max="10" value="1"></label>
-    <label>Min relevance <span id="f-rel-v">1</span><input type="range" id="f-rel" min="1" max="10" value="1"></label>
-    <label>Published within
+    <label class="only-new">Min upvotes
+      <select id="f-up"><option value="0">Any</option><option>5</option><option>10</option><option>25</option><option>50</option><option>100</option></select>
+    </label>
+    <label class="only-new">Min relevance <span id="f-rel-v">1</span><input type="range" id="f-rel" min="1" max="10" value="1"></label>
+    <label class="only-new">Published within
       <select id="f-age"><option value="0">Any time</option><option value="2">2 days</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option></select>
     </label>
-    <label>Category <select id="f-cat"><option value="">All</option></select></label>
-    <label>Topic <select id="f-topic"><option value="">All</option></select></label>
-    <label class="check"><input type="checkbox" id="f-code"> Has code / weights</label>
-    <label class="check"><input type="checkbox" id="f-hide"> Hide papers already in my library</label>
-    <label>Sort by
-      <select id="f-sort">
-        <option value="score">Best match (importance × relevance)</option>
-        <option value="importance">Importance</option>
-        <option value="relevance">Relevance</option>
-        <option value="date">Newest</option>
-        <option value="citations">Citations</option>
-      </select>
+    <label class="only-new">Tag <select id="f-tag"><option value="">All</option></select></label>
+    <label class="check only-new"><input type="checkbox" id="f-code"> Has code</label>
+    <label class="only-classics hidden">Min citations
+      <select id="f-cites"><option value="0">Any</option><option>100</option><option>1000</option><option>10000</option></select>
     </label>
-    <p class="muted small">Importance is an AI estimate from the abstract, not a fact. Brand-new papers have few citations, so citations matter more for older ones.</p>
+    <label class="check only-classics hidden"><input type="checkbox" id="f-open"> Only papers I can open</label>
+    <label class="check"><input type="checkbox" id="f-hide"> Hide papers already in my library</label>
+    <label>Sort by <select id="f-sort"></select></label>
+    <p class="muted small" id="f-note"></p>
   </aside>
   <section class="feed">
     <div class="feed-head"><span id="feed-count"></span><span id="feed-updated" class="muted small"></span></div>
@@ -138,11 +150,12 @@
       <input type="password" id="s-key" placeholder="sk-ant-…" autocomplete="off">
       <span class="muted small" id="s-key-hint"></span>
     </label>
-    <label>Your interests <span class="muted small">(one per line; used to find papers and judge relevance)</span>
+    <label>Your interests <span class="muted small">(one per line; Claude judges how relevant each new paper is to them)</span>
       <textarea id="s-interests" rows="5"></textarea>
     </label>
-    <label>arXiv categories <span class="muted small">(comma-separated, e.g. cs.LG, cs.CV, stat.ML; leave empty for all)</span>
-      <input id="s-cats">
+    <label>Semantic Scholar API key <span class="muted small">(optional; free, makes Classics searches fail less often)</span>
+      <input type="password" id="s-s2key" autocomplete="off">
+      <span class="muted small" id="s-s2key-hint"></span>
     </label>
     <label>Default explanation level <select id="s-level"></select></label>
     <p class="muted small">Stored only on this computer, in the app's data folder.</p>

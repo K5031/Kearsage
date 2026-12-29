@@ -18,7 +18,7 @@ _lock = threading.Lock()
 DEFAULT_CONFIG = {
     "api_key": "",
     "interests": ["large language models", "reinforcement learning"],
-    "categories": ["cs.LG", "cs.CL", "cs.AI"],
+    "s2_key": "",
     "level": "medium",  # noob | apprentice | medium | tuff | god
     "plain_titles": True,
 }
@@ -112,14 +112,17 @@ def append_chat(pid, msgs):
         save_chat(pid, get_chat(pid) + msgs)
 
 
-# ---- discovery feed
-def get_feed():
-    return _read(DATA / "feed.json", {"papers": [], "updated": None})
+# ---- the Discover lists: "new" (feed.json) and "classics" (classics.json)
+FEED_FILES = {"new": "feed.json", "classics": "classics.json"}
+
+
+def get_feed(mode: str = "new"):
+    return _read(DATA / FEED_FILES[mode], {"papers": [], "updated": None})
 
 
 # Search and title rewriting both rewrite the feed: hold this from reading it to saving it.
 feed_lock = threading.Lock()
 
 
-def save_feed(feed):
-    _write(DATA / "feed.json", feed)
+def save_feed(feed, mode: str = "new"):
+    _write(DATA / FEED_FILES[mode], feed)

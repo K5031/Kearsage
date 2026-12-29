@@ -1,34 +1,64 @@
 # Discover
 
-A feed of recent arXiv papers matching the user's interests, which Claude scores for
-importance and relevance and can retitle in plain words, with filters to narrow it.
+Two lists of papers to decide on: **New**, the new papers people are reading, and
+**Classics**, the most cited papers on a topic. Both can be retitled in plain words and
+filtered.
 
-## Importance and relevance from Claude, citations beside them
+## Importance guessed by Claude over the newest arXiv matches
 
-Status: implemented — new papers have no citations yet, so the importance must come from reading them.
+Status: rejected — replaced by [two lists](#two-lists-new-papers-people-are-reading-and-the-classics-of-a-topic); the pool was mostly papers nobody reads.
 
 ### Problem
-The feed is papers from the last days or weeks. Citation counts are zero or missing for
-nearly all of them, so they cannot rank what is worth a look.
-
-### Decision
-`ai.score` sends titles and abstracts in batches of 30 at low effort with a JSON schema,
-and gets importance (1–10, for the field), relevance (1–10, for the user's interests), a
-one-line why and tags. Semantic Scholar citation counts are fetched best-effort and shown
-beside the scores, never mixed into them. Scores and plain titles of papers already in the
-feed are kept on the next Search, so only new papers are paid for. When arXiv fails on
-every interest the feed is left as it was; when it fails on some, their papers stay with
-their scores. Search and title rewriting save the feed under one lock (`store.feed_lock`),
-each re-reading it first so neither drops what the other wrote.
+The first version took the 25 newest arXiv papers per interest and had Claude score each
+for importance and relevance from its abstract, because new papers have no citations.
 
 ### Alternatives considered
-- Citation counts as the ranking: empty for recent papers.
-- Semantic Scholar as the paper source: rate-limits hard on the free tier; arXiv's API
-  is used instead, three seconds apart.
+- Keeping it with a larger pool: arXiv takes anything and a broad interest matches
+  hundreds of papers a week, so a bigger pool is more of the same noise and more tokens
+  to score. An importance guess from an abstract cannot fix a pool that is mostly papers
+  nobody will read, which is what the user saw.
+
+## Two lists: new papers people are reading, and the classics of a topic
+
+Status: implemented — the user does not want unknown preprints, and also wants a way to find famous papers.
+
+### Problem
+The newest arXiv matches per interest are mostly papers nobody will read (see
+[the rejected decision](#importance-guessed-by-claude-over-the-newest-arxiv-matches)).
+Separately, someone new to a topic wants its famous papers, which a recency feed never
+shows.
+
+### Decision
+Discover has two lists, saved apart (`feed.json`, `classics.json`, `store.FEED_FILES`):
+- **New** (`papers.hf_daily`): Hugging Face Daily Papers for each day of the window,
+  where people pick and upvote the notable new arXiv papers. The 150 most upvoted in the
+  window are kept. Importance is the upvote count, free. With a key, `ai.score` asks
+  Claude for relevance to the interests only, with a why line and tags, in parallel
+  batches of 30, once per paper. Best match sorts by relevance times the log of upvotes,
+  so relevance leads and attention breaks ties.
+- **Classics** (`papers.classics`): Semantic Scholar's bulk search for a topic and
+  optional years, the 100 most cited, with influential citations beside them. No Claude
+  scoring. A paper without an arXiv ID is listed with a Semantic Scholar link but cannot
+  be opened. A 429 is retried three times with backoff; an optional Semantic Scholar key
+  (`s2_key`) raises the rate limit.
+
+A search that fails keeps the list it would replace. arXiv's API remains for opening a
+paper by link, ID or title. Scores and plain titles of papers already in a list are kept
+on the next search of it. Search and title rewriting save a list under one lock
+(`store.feed_lock`), each re-reading it first so neither drops what the other wrote.
+
+### Alternatives considered
+- Citation counts for new papers: 46 of 48 papers in the user's arXiv feed had none.
+- Keeping arXiv with a larger pool, or Claude guessing importance: see the rejected
+  decision above.
+- Claude judging every paper of the window: about 50 a day, so 700 in 14 days.
 
 ### Consequences
-Importance is a judgement from the abstract and can be wrong; the why line lets the user
-check it. A Search without an API key still fills the feed, unscored.
+New is free to fill and rank; relevance costs tokens once per paper. Hugging Face
+features mostly ML and LLM work, so other fields get a thin New list, and a relevant
+paper with few upvotes can fall outside the 150. Semantic Scholar's free tier is often
+busy, so a Classics search can take a few retries or fail until a key is added. Famous
+papers from before arXiv cannot be opened.
 
 ## Plain-word titles per level
 

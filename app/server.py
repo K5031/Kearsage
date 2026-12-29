@@ -74,6 +74,7 @@ def _paper(pid):
 def get_config():
     cfg = store.get_config()
     key = cfg.pop("api_key")
+    cfg["has_s2_key"] = bool(cfg.pop("s2_key", ""))
     source = ai.key_source()
     cfg["has_key"] = bool(source)
     cfg["key_hint"] = ("…" + key[-4:]) if key else ("from environment" if source else "")
@@ -84,8 +85,9 @@ def get_config():
 @app.post("/api/config")
 async def set_config(req: Request):
     body = await req.json()
-    if "api_key" in body and not body["api_key"]:
-        body.pop("api_key")  # blank field = keep existing key
+    for k in ("api_key", "s2_key"):
+        if k in body and not body[k]:
+            body.pop(k)  # blank field = keep the saved key
     if "level" in body:
         body["level"] = ai.level_of(body["level"])
     store.save_config(body)
@@ -230,33 +232,31 @@ async def chat(pid: str, req: Request):
 _job = {"running": False, "log": [], "error": None}
 
 
-def _run_discover(days):
+def _run_discover(params: dict):
+    """A Search of one list: "new" (Hugging Face, Claude judges relevance) or "classics"
+    (Semantic Scholar, ranked by citations, no Claude scoring). A failed search keeps the list."""
+    mode = params["mode"]
     log = _job["log"].append
     try:
         cfg = store.get_config()
-        found, failed = papers.discover(cfg["interests"], cfg["categories"], days=days, on_progress=log)
-        log(f"Found {len(found)} recent papers")
-        if failed and not found:
-            raise RuntimeError("arXiv didn't answer, so your feed was kept as it was. Try again in a minute.")
-        old = {p["id"]: p for p in store.get_feed()["papers"]}
-        ids = {p["id"] for p in found}
-        # Papers of topics arXiv failed on stay, with their scores, until a search answers for them.
-        found += [p for p in old.values() if p["id"] not in ids and set(p.get("matched", [])) & set(failed)]
-        _carry_over(found, old)
-        log("Looking up citation counts (Semantic Scholar)…")
-        cites = papers.semantic_scholar([p["id"] for p in found])
-        for p in found:
-            p.update(cites.get(p["id"], {}))
-        todo = [p for p in found if "importance" not in p]
+        if mode == "new":
+            found = papers.hf_daily(params["days"], on_progress=log)
+        else:
+            found = papers.classics(
+                params["topic"], params.get("year_from"), params.get("year_to"), api_key=cfg["s2_key"], on_progress=log
+            )
+        log(f"Found {len(found)} papers")
+        _carry_over(found, {p["id"]: p for p in store.get_feed(mode)["papers"]})
+        todo = [p for p in found if "relevance" not in p] if mode == "new" else []
         if todo:
             try:
                 scores = ai.score(todo, on_progress=log)
                 for p in todo:
                     p.update(scores.get(p["id"], {}))
             except (ai.NoKey, anthropic.AuthenticationError):
-                log("No valid API key: skipped AI importance/relevance scoring. Add a key in Settings.")
-            except Exception as e:  # noqa: BLE001 - never lose the feed over scoring
-                log(f"AI scoring failed: {e}")
+                log("No valid API key: ranked by upvotes only. Add a key in Settings to judge relevance.")
+            except Exception as e:  # noqa: BLE001 - never lose the list over scoring
+                log(f"Judging relevance failed: {e}")
         level = ai.level_of(cfg.get("level"))
         need = [p for p in found if level not in p.get("plain", {})]
         if need and cfg.get("plain_titles", True):
@@ -265,12 +265,15 @@ def _run_discover(days):
                 for p in need:
                     if p["id"] in got:
                         p.setdefault("plain", {})[level] = got[p["id"]]
+            except ai.NoKey:
+                pass
             except Exception as e:  # noqa: BLE001
                 log(f"Couldn't simplify titles: {e}")
         with store.feed_lock:
             # titles written while this search ran are kept too
-            _carry_over(found, {p["id"]: p for p in store.get_feed()["papers"]})
-            store.save_feed({"papers": found, "updated": time.time(), "days": days})
+            _carry_over(found, {p["id"]: p for p in store.get_feed(mode)["papers"]})
+            query = {k: v for k, v in params.items() if k != "mode"}
+            store.save_feed({"papers": found, "updated": time.time(), "query": query}, mode)
         log("Done")
     except Exception as e:  # noqa: BLE001
         _job["error"] = str(e)
@@ -286,18 +289,41 @@ def _carry_over(found, old):
         if not before:
             continue
         p["plain"] = {**before.get("plain", {}), **p.get("plain", {})}
-        if "importance" in before and "importance" not in p:
-            for k in ("relevance", "importance", "why", "tags"):
+        if "relevance" in before and "relevance" not in p:
+            for k in ("relevance", "why", "tags"):
                 p[k] = before.get(k)
+
+
+def _mode(value) -> str:
+    if value not in store.FEED_FILES:
+        raise HTTPException(400, "Unknown list")
+    return value
+
+
+def _year(value):
+    return int(value) if str(value or "").strip() else None
 
 
 @app.post("/api/discover")
 async def discover(req: Request):
     body = await req.json()
+    mode = _mode(body.get("mode", "new"))
+    if mode == "new":
+        params = {"mode": mode, "days": max(1, min(30, int(body.get("days", 7))))}
+    else:
+        topic = (body.get("topic") or "").strip()
+        if not topic:
+            raise HTTPException(400, "Type a topic to find its classics")
+        params = {
+            "mode": mode,
+            "topic": topic,
+            "year_from": _year(body.get("year_from")),
+            "year_to": _year(body.get("year_to")),
+        }
     if _job["running"]:
         return {"started": False}
     _job.update(running=True, log=[], error=None)
-    threading.Thread(target=_run_discover, args=(int(body.get("days", 14)),), daemon=True).start()
+    threading.Thread(target=_run_discover, args=(params,), daemon=True).start()
     return {"started": True}
 
 
@@ -309,18 +335,19 @@ def discover_status():
 @app.post("/api/plain-titles")
 async def plain_titles(req: Request):
     """Simplify feed titles at a level (only the ones not done yet). Returns {id: title}."""
-    level = ai.level_of((await req.json()).get("level"))
+    body = await req.json()
+    level, mode = ai.level_of(body.get("level")), _mode(body.get("mode", "new"))
 
     def work():
-        need = [p for p in store.get_feed()["papers"] if level not in p.get("plain", {})]
+        need = [p for p in store.get_feed(mode)["papers"] if level not in p.get("plain", {})]
         got = ai.plain_titles(need, level) if need else {}
         with store.feed_lock:  # a Search may have saved a new feed meanwhile
-            feed = store.get_feed()
+            feed = store.get_feed(mode)
             for p in feed["papers"]:
                 if p["id"] in got:
                     p.setdefault("plain", {})[level] = got[p["id"]]
             if got:
-                store.save_feed(feed)
+                store.save_feed(feed, mode)
         return {p["id"]: p["plain"][level] for p in feed["papers"] if level in p.get("plain", {})}
 
     try:
@@ -334,8 +361,8 @@ async def plain_titles(req: Request):
 
 
 @app.get("/api/feed")
-def feed():
-    f = store.get_feed()
+def feed(mode: str = "new"):
+    f = store.get_feed(_mode(mode))
     lib = store.library()
     for p in f["papers"]:
         p["in_library"] = p["id"] in lib

@@ -210,3 +210,15 @@ dialog label { display: flex; flex-direction: column; gap: 5px; margin-bottom: 1
 .levels.compact button.ready::after { display: none; }
 .r-plain { font-size: 15.5px; font-weight: 600; margin-bottom: 2px; }
 .r-plain:not(.hidden) + h2 { font-size: 13px; font-weight: 400; color: var(--muted); }
+
+/* Discover: New / Classics */
+.modes { display: flex; gap: 16px; }
+.modes button { border: none; padding: 4px 0; border-radius: 0; color: var(--muted); border-bottom: 1px solid transparent; font-size: 14px; }
+.modes button:hover { color: var(--text); }
+.modes button.active { color: var(--text); border-bottom-color: var(--text); }
+.only-new, .only-classics { display: flex; flex-direction: column; gap: 12px; }
+.only-new.hidden, .only-classics.hidden { display: none; }
+.filters label.only-new, .filters label.only-classics { display: flex; }
+.filters label.only-new.hidden, .filters label.only-classics.hidden { display: none; }
+.row.years { gap: 10px; }
+.row.years label { flex: 1; min-width: 0; }

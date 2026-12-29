@@ -1,4 +1,4 @@
-"""The HTTP API, with Claude and arXiv faked."""
+"""The HTTP API, with Claude and the paper sources faked."""
 
 import _setup  # noqa: F401
 from fastapi.testclient import TestClient
@@ -15,6 +15,11 @@ def test_config_never_returns_the_key() -> None:
     api.post("/api/config", json={"api_key": ""})  # a blank field keeps the key
     assert store.get_config()["api_key"] == "sk-secret-abcd"
     assert [lv["id"] for lv in cfg["levels"]] == ai.LEVEL_ORDER
+    api.post("/api/config", json={"s2_key": "s2-secret"})
+    cfg = api.get("/api/config").json()
+    assert "s2_key" not in cfg and cfg["has_s2_key"]
+    api.post("/api/config", json={"s2_key": ""})  # blank keeps it too
+    assert store.get_config()["s2_key"] == "s2-secret"
 
 
 def test_plain_titles_only_asks_for_missing_ones() -> None:
@@ -41,88 +46,127 @@ def test_plain_titles_without_a_key_is_401() -> None:
     assert api.post("/api/plain-titles", json={"level": "god"}).status_code == 401
 
 
-def test_discover_keeps_earlier_scores_and_titles() -> None:
-    store.save_feed(
-        {
-            "papers": [
-                {"id": "old", "importance": 7, "relevance": 6, "why": "w", "tags": [], "plain": {"medium": "kept"}}
-            ]
-        }
-    )
-    store.save_config({"level": "medium"})
-    papers.discover = lambda *a, **k: ([{"id": "old", "title": "O"}, {"id": "new", "title": "N"}], [])
-    papers.semantic_scholar = lambda ids: {}
+NEW = {"mode": "new", "days": 7}
+CLASSICS = {"mode": "classics", "topic": "rl", "year_from": 2015, "year_to": 2020}
+
+
+def test_new_search_keeps_earlier_relevance_and_titles() -> None:
+    store.save_feed({"papers": [{"id": "old", "relevance": 6, "why": "w", "tags": [], "plain": {"medium": "kept"}}]})
+    store.save_config({"level": "medium", "plain_titles": True})
+    papers.hf_daily = lambda days, on_progress=None: [
+        {"id": "old", "title": "O", "upvotes": 9},
+        {"id": "new", "title": "N", "upvotes": 4},
+    ]
     scored, simplified = [], []
-    ai.score = lambda todo, on_progress=None: scored.extend(p["id"] for p in todo) or {"new": {"importance": 3}}
+    ai.score = lambda todo, on_progress=None: scored.extend(p["id"] for p in todo) or {"new": {"relevance": 3}}
     ai.plain_titles = lambda need, level, on_progress=None: simplified.extend(p["id"] for p in need) or {"new": "n"}
-    server._run_discover(7)
+    server._run_discover(NEW)
     assert scored == ["new"] and simplified == ["new"]
     got = {p["id"]: p for p in store.get_feed()["papers"]}
-    assert got["old"]["importance"] == 7 and got["old"]["plain"] == {"medium": "kept"}
-    assert got["new"]["importance"] == 3 and got["new"]["plain"] == {"medium": "n"}
+    assert got["old"]["relevance"] == 6 and got["old"]["plain"] == {"medium": "kept"} and got["old"]["upvotes"] == 9
+    assert got["new"]["relevance"] == 3 and got["new"]["plain"] == {"medium": "n"}
 
 
-def test_discover_skips_titles_when_switched_off() -> None:
+def test_new_search_without_a_key_still_lists_papers() -> None:
+    store.save_feed({"papers": []})
+    papers.hf_daily = lambda days, on_progress=None: [{"id": "z", "title": "Z", "upvotes": 80}]
+
+    def no_key(*a, **k):
+        raise ai.NoKey("No key")
+
+    ai.score = ai.plain_titles = no_key
+    server._run_discover(NEW)
+    assert store.get_feed()["papers"][0]["upvotes"] == 80 and server._job["error"] is None
+
+
+def test_new_search_skips_titles_when_switched_off() -> None:
     store.save_feed({"papers": []})
     store.save_config({"plain_titles": False})
-    papers.discover = lambda *a, **k: ([{"id": "x", "title": "X", "importance": 5}], [])
-    papers.semantic_scholar = lambda ids: {}
+    papers.hf_daily = lambda days, on_progress=None: [{"id": "x", "title": "X", "relevance": 5}]
+    ai.score = lambda todo, on_progress=None: {}
 
     def boom(*a, **k):
         raise AssertionError("titles are switched off")
 
     ai.plain_titles = boom
-    server._run_discover(7)
+    server._run_discover(NEW)
     assert not any("simplify" in line for line in server._job["log"]), server._job["log"]
     store.save_config({"plain_titles": True})
 
 
-def test_search_that_arxiv_fails_keeps_the_feed() -> None:
-    kept = [{"id": "k", "title": "K", "importance": 8, "matched": ["llms"]}]
+def test_a_failed_search_keeps_the_list() -> None:
+    kept, classic = [{"id": "k", "title": "K", "upvotes": 8}], [{"id": "c", "title": "C", "citations": 5}]
     store.save_feed({"papers": kept})
-    papers.discover = lambda *a, **k: ([], ["llms"])
-    server._run_discover(7)
-    assert store.get_feed()["papers"] == kept and "arXiv" in server._job["error"]
+    store.save_feed({"papers": classic}, "classics")
+
+    def down(*a, **k):
+        raise RuntimeError("Hugging Face didn't answer")
+
+    papers.hf_daily = papers.classics = down
+    server._run_discover(NEW)
+    assert store.get_feed()["papers"] == kept and "answer" in server._job["error"]
+    server._run_discover(CLASSICS)
+    assert store.get_feed("classics")["papers"] == classic
 
 
-def test_papers_of_a_failed_topic_stay_with_their_scores() -> None:
-    store.save_feed(
-        {
-            "papers": [
-                {"id": "a", "title": "A", "importance": 8, "matched": ["rl"]},
-                {"id": "b", "title": "B", "importance": 2, "matched": ["llms"]},
-            ]
-        }
-    )
-    papers.discover = lambda *a, **k: ([{"id": "c", "title": "C", "importance": 5, "matched": ["llms"]}], ["rl"])
-    papers.semantic_scholar = lambda ids: {}
-    ai.plain_titles = lambda need, level, on_progress=None: {}
-    server._run_discover(7)
-    got = {p["id"]: p for p in store.get_feed()["papers"]}
-    assert set(got) == {"a", "c"} and got["a"]["importance"] == 8
+def test_classics_never_ask_claude_for_scores_and_are_kept_apart() -> None:
+    store.save_feed({"papers": [{"id": "n1", "title": "N"}]})
+    store.save_config({"level": "noob", "plain_titles": True, "s2_key": "k2"})
+    asked = {}
+
+    def classics(topic, year_from=None, year_to=None, api_key="", on_progress=None):
+        asked.update(topic=topic, years=(year_from, year_to), key=api_key)
+        return [{"id": "1706.03762", "title": "Attention", "citations": 100000, "openable": True}]
+
+    papers.classics = classics
+
+    def boom(*a, **k):
+        raise AssertionError("classics are ranked by citations, not Claude")
+
+    ai.score = boom
+    ai.plain_titles = lambda need, level, on_progress=None: {"1706.03762": "plain"}
+    server._run_discover(CLASSICS)
+    assert asked == {"topic": "rl", "years": (2015, 2020), "key": "k2"}
+    got = api.get("/api/feed?mode=classics").json()
+    assert got["papers"][0]["plain"] == {"noob": "plain"} and got["query"]["topic"] == "rl"
+    assert [p["id"] for p in api.get("/api/feed").json()["papers"]] == ["n1"]
+
+
+def test_plain_titles_for_classics_go_to_the_classics_list() -> None:
+    store.save_feed({"papers": [{"id": "c9", "title": "C"}]}, "classics")
+    ai.plain_titles = lambda need, level, on_progress=None: {p["id"]: "simple" for p in need}
+    res = api.post("/api/plain-titles", json={"level": "god", "mode": "classics"}).json()
+    assert res["titles"] == {"c9": "simple"}
+    assert store.get_feed("classics")["papers"][0]["plain"] == {"god": "simple"}
 
 
 def test_titles_written_during_a_search_are_not_lost() -> None:
-    store.save_feed({"papers": [{"id": "s", "title": "S", "importance": 1}]})
+    store.save_feed({"papers": [{"id": "s", "title": "S", "relevance": 1}]})
     store.save_config({"level": "medium"})
-    papers.discover = lambda *a, **k: ([{"id": "s", "title": "S"}], [])
-    papers.semantic_scholar = lambda ids: {}
+    papers.hf_daily = lambda days, on_progress=None: [{"id": "s", "title": "S"}]
+    ai.score = lambda todo, on_progress=None: {}
 
     def meanwhile(need, level, on_progress=None):  # the title endpoint saves while Search runs
-        store.save_feed({"papers": [{"id": "s", "title": "S", "importance": 1, "plain": {"god": "g"}}]})
+        store.save_feed({"papers": [{"id": "s", "title": "S", "relevance": 1, "plain": {"god": "g"}}]})
         return {"s": "m"}
 
     ai.plain_titles = meanwhile
-    server._run_discover(7)
+    server._run_discover(NEW)
     assert store.get_feed()["papers"][0]["plain"] == {"god": "g", "medium": "m"}
 
 
 def test_search_is_marked_running_before_it_starts() -> None:
     server._job.update(running=False)
+    real = server.threading.Thread
     server.threading.Thread = lambda **kw: type("T", (), {"start": lambda self: None})()
-    assert api.post("/api/discover", json={"days": 7}).json() == {"started": True}
-    assert api.post("/api/discover", json={"days": 7}).json() == {"started": False}
+    assert api.post("/api/discover", json=NEW).json() == {"started": True}
+    assert api.post("/api/discover", json=CLASSICS).json() == {"started": False}
+    server.threading.Thread = real
     server._job.update(running=False)
+
+
+def test_classics_need_a_topic() -> None:
+    assert api.post("/api/discover", json={"mode": "classics", "topic": " "}).status_code == 400
 
 
 def test_other_sites_cannot_use_the_api() -> None:

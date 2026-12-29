@@ -15,6 +15,8 @@ def test_config_defaults_and_private_file() -> None:
     cfg = store.get_config()
     assert cfg["api_key"] == "sk-test" and cfg["level"] == "god"
     assert "not_a_setting" not in json.loads((store.DATA / "config.json").read_text())
+    store.save_config({"s2_key": "s2"})
+    assert store.get_config()["s2_key"] == "s2" and "categories" not in store.DEFAULT_CONFIG
     assert stat.S_IMODE(os.stat(store.DATA / "config.json").st_mode) == 0o600
 
 

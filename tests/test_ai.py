@@ -53,10 +53,17 @@ def test_plain_titles_skips_refusals_and_blanks() -> None:
     assert ai.plain_titles(feed(1), "god") == {}
 
 
-def test_score_clamps_to_one_to_ten() -> None:
-    row = {"id": "p0", "relevance": 0, "importance": 99, "why": "w", "tags": ["t"]}
-    ai.client = lambda: FakeClient(lambda kw: ("end_turn", {"papers": [row]}))
-    assert ai.score(feed(1))["p0"] == {"relevance": 1, "importance": 10, "why": "w", "tags": ["t"]}
+def test_score_asks_for_relevance_only_and_clamps_it() -> None:
+    def reply(kw):
+        return "end_turn", {"papers": [{"id": i, "relevance": 99, "why": "w", "tags": ["t"]} for i in ids_in(kw)]}
+
+    fake = FakeClient(reply)
+    ai.client = lambda: fake
+    got = ai.score(feed(65))
+    assert len(fake.calls) == 3 and len(got) == 65
+    assert got["p0"] == {"relevance": 10, "why": "w", "tags": ["t"]}
+    schema = fake.calls[0]["output_config"]["format"]["schema"]
+    assert "importance" not in str(schema) and "importance" not in fake.calls[0]["messages"][0]["content"]
 
 
 def test_every_call_asks_for_the_refusal_fallback() -> None:

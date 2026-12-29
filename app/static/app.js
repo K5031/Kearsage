@@ -2,7 +2,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = window.escapeHtml;
 
-const state = { config: null, feed: [], paper: null, level: "medium", gistAbort: null, chatBusy: false };
+const state = { config: null, mode: "new", feed: [], query: null, paper: null, level: "medium", gistAbort: null, chatBusy: false };
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -74,7 +74,7 @@ async function loadConfig() {
   $("#d-interests").textContent = "Your interests: " + (state.config.interests.join(", ") || "none yet. Add some in Settings.");
   buildLevels();
   showPlainSwitch();
-  if (!state.config.has_key) banner("Add your Anthropic API key to get explanations and AI-ranked papers.", "warn", { label: "Open settings", fn: openSettings });
+  if (!state.config.has_key) banner("Add your Anthropic API key to get explanations, and relevance to your interests in Discover.", "warn", { label: "Open settings", fn: openSettings });
 }
 
 function openSettings() {
@@ -82,7 +82,8 @@ function openSettings() {
   $("#s-key").value = "";
   $("#s-key-hint").textContent = c.has_key ? `Saved key: ${c.key_hint}. Leave blank to keep it.` : "Get one at console.anthropic.com.";
   $("#s-interests").value = c.interests.join("\n");
-  $("#s-cats").value = c.categories.join(", ");
+  $("#s-s2key").value = "";
+  $("#s-s2key-hint").textContent = c.has_s2_key ? "Saved. Leave blank to keep it." : "Get one at semanticscholar.org/product/api.";
   $("#s-level").innerHTML = c.levels.map((l) => `<option value="${l.id}" ${l.id === c.level ? "selected" : ""}>${l.label}</option>`).join("");
   $("#settings").showModal();
 }
@@ -91,11 +92,12 @@ $("#settings-form").addEventListener("submit", async (e) => {
   if (e.submitter?.value !== "save") return;
   const body = {
     interests: $("#s-interests").value.split("\n").map((s) => s.trim()).filter(Boolean),
-    categories: $("#s-cats").value.split(",").map((s) => s.trim()).filter(Boolean),
     level: $("#s-level").value,
   };
   const key = $("#s-key").value.trim();
   if (key) body.api_key = key;
+  const s2 = $("#s-s2key").value.trim();
+  if (s2) body.s2_key = s2;
   try {
     await api("/api/config", { method: "POST", body: JSON.stringify(body) });
     await loadConfig();
@@ -319,77 +321,118 @@ async function loadLibrary() {
   });
 }
 
-// ---------------- discover
+// ---------------- discover: "new" (Hugging Face, upvotes) and "classics" (Semantic Scholar, citations)
+const SORTS = {
+  new: [["match", "Best match (relevance, then upvotes)"], ["upvotes", "Upvotes"], ["relevance", "Relevance"], ["date", "Newest"]],
+  classics: [["citations", "Citations"], ["influential", "Influential citations"], ["date", "Newest"], ["oldest", "Oldest"]],
+};
+const NOTES = {
+  new: "Upvotes are how many people on Hugging Face liked the paper. Relevance is Claude's judgement against your interests.",
+  classics: "Influential citations count only papers that build on the work, not ones that just mention it.",
+};
+
+function setMode(mode) {
+  state.mode = mode;
+  localStorage.setItem("discoverMode", mode);
+  $$("#d-modes button").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  $$(".only-new").forEach((e) => e.classList.toggle("hidden", mode !== "new"));
+  $$(".only-classics").forEach((e) => e.classList.toggle("hidden", mode !== "classics"));
+  $("#f-sort").innerHTML = SORTS[mode].map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
+  $("#f-note").textContent = NOTES[mode];
+  loadFeed();
+}
+$$("#d-modes button").forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
+
 async function loadFeed() {
-  const f = await api("/api/feed");
+  const mode = state.mode;
+  const f = await api(`/api/feed?mode=${mode}`);
+  if (mode !== state.mode) return;
   state.feed = f.papers;
+  state.query = f.query || null;
+  if (mode === "classics" && f.query && !$("#d-topic").value) {
+    $("#d-topic").value = f.query.topic || "";
+    $("#d-from").value = f.query.year_from || "";
+    $("#d-to").value = f.query.year_to || "";
+  }
   $("#feed-updated").textContent = f.updated ? `Updated ${new Date(f.updated * 1000).toLocaleString()}` : "";
-  const cats = [...new Set(state.feed.flatMap((p) => p.categories))].sort();
-  const topics = [...new Set(state.feed.flatMap((p) => p.matched || []))].sort();
-  const keep = (sel, opts) => { const v = sel.value; sel.innerHTML = `<option value="">All</option>` + opts.map((o) => `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join(""); };
-  keep($("#f-cat"), cats);
-  keep($("#f-topic"), topics);
+  const tags = [...new Set(state.feed.flatMap((p) => p.tags || []))].sort();
+  const sel = $("#f-tag"), v = sel.value;
+  sel.innerHTML = `<option value="">All</option>` + tags.map((o) => `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join("");
   renderFeed();
 }
 
+const num = (n) => (n || 0).toLocaleString();
+
 function renderFeed() {
-  const text = $("#f-text").value.toLowerCase();
-  const imp = +$("#f-imp").value, rel = +$("#f-rel").value, age = +$("#f-age").value;
-  const cat = $("#f-cat").value, topic = $("#f-topic").value, code = $("#f-code").checked, hide = $("#f-hide").checked;
-  $("#f-imp-v").textContent = imp; $("#f-rel-v").textContent = rel;
+  const mode = state.mode, text = $("#f-text").value.toLowerCase(), hide = $("#f-hide").checked;
+  const rel = +$("#f-rel").value, up = +$("#f-up").value, age = +$("#f-age").value, tag = $("#f-tag").value;
+  const code = $("#f-code").checked, cites = +$("#f-cites").value, openable = $("#f-open").checked;
+  $("#f-rel-v").textContent = rel;
   const cutoff = age ? new Date(Date.now() - age * 864e5).toISOString().slice(0, 10) : "";
-  let list = state.feed.filter((p) =>
+  const list = state.feed.filter((p) =>
     (!text || (p.title + " " + p.abstract + " " + Object.values(p.plain || {}).join(" ")).toLowerCase().includes(text)) &&
-    (imp <= 1 || (p.importance || 0) >= imp) &&
-    (rel <= 1 || (p.relevance || 0) >= rel) &&
-    (!cutoff || p.published >= cutoff) &&
-    (!cat || p.categories.includes(cat)) &&
-    (!topic || (p.matched || []).includes(topic)) &&
-    (!code || p.has_code) && (!hide || !p.in_library));
+    (!hide || !p.in_library) &&
+    (mode !== "new" || ((rel <= 1 || (p.relevance || 0) >= rel) && (p.upvotes || 0) >= up &&
+      (!cutoff || p.published >= cutoff) && (!tag || (p.tags || []).includes(tag)) && (!code || p.has_code))) &&
+    (mode !== "classics" || ((p.citations || 0) >= cites && (!openable || p.openable))));
   const key = {
-    score: (p) => (p.importance || 0) * (p.relevance || 0),
-    importance: (p) => p.importance || 0, relevance: (p) => p.relevance || 0,
-    date: (p) => p.published, citations: (p) => p.citations || 0,
-  }[$("#f-sort").value];
+    match: (p) => (p.relevance || 0) * Math.log10((p.upvotes || 0) + 10),
+    upvotes: (p) => p.upvotes || 0, relevance: (p) => p.relevance || 0,
+    citations: (p) => p.citations || 0, influential: (p) => p.influential || 0,
+    date: (p) => p.published, oldest: (p) => -(+p.published || 0),
+  }[$("#f-sort").value] || ((p) => 0);
   list.sort((a, b) => (key(b) > key(a) ? 1 : key(b) < key(a) ? -1 : 0));
   $("#feed-count").textContent = state.feed.length ? `${list.length} of ${state.feed.length} papers` : "";
   const el = $("#feed-list");
-  if (!state.feed.length) { el.innerHTML = `<div class="empty"><h3>No papers yet</h3><p class="muted">Set your interests in Settings, then press <b>Search</b> to pull recent arXiv papers and have them ranked for you.</p></div>`; return; }
+  if (!state.feed.length) {
+    el.innerHTML = mode === "new"
+      ? `<div class="empty"><h3>No papers yet</h3><p class="muted">Press <b>Search</b> to get the new papers people are upvoting. With an API key, Claude also judges how relevant each one is to your interests.</p></div>`
+      : `<div class="empty"><h3>No classics yet</h3><p class="muted">Type a topic, optionally a range of years, and press <b>Search</b> to see its most cited papers.</p></div>`;
+    return;
+  }
   if (!list.length) { el.innerHTML = `<p class="muted">No papers match these filters.</p>`; return; }
-  const score = (label, v) => `<span>${label} <b>${v || "–"}</b></span>`;
+  const authors = (p) => `<span>${esc(p.authors.slice(0, 3).join(", "))}${p.authors.length > 3 ? " et al." : ""}</span>`;
+  const meta = (p) => mode === "new"
+    ? `<span><b>${num(p.upvotes)}</b> upvotes</span><span>Relevance <b>${p.relevance || "–"}</b></span>
+       ${p.has_code ? `<span>Code</span>` : ""}<span>${esc(p.published)}</span>${authors(p)}`
+    : `<span><b>${num(p.citations)}</b> citations</span><span>${num(p.influential)} influential</span>
+       <span>${esc(p.published)}</span>${p.venue ? `<span>${esc(p.venue)}</span>` : ""}${authors(p)}`;
+  const canOpen = (p) => mode === "new" || p.openable;
   el.innerHTML = list.slice(0, 200).map((p) => `
     <article class="card" data-id="${esc(p.id)}">
       ${plainTitle(p) ? `<h3>${esc(plainTitle(p))}</h3><div class="orig-title">${esc(p.title)}</div>` : `<h3>${esc(p.title)}</h3>`}
-      <div class="meta">
-        ${score("Importance", p.importance)}${score("Relevance", p.relevance)}
-        ${p.citations != null ? `<span>${p.citations} citations</span>` : ""}
-        ${p.has_code ? `<span>Code</span>` : ""}
-        <span>${esc(p.published)}</span>
-        <span>${esc(p.authors.slice(0, 3).join(", "))}${p.authors.length > 3 ? " et al." : ""}</span>
-      </div>
+      <div class="meta">${meta(p)}</div>
       ${p.why ? `<p class="why">${esc(p.why)}</p>` : ""}
-      <details><summary>Abstract</summary><p class="small">${esc(p.abstract)}</p></details>
+      ${p.abstract ? `<details><summary>Abstract</summary><p class="small">${esc(p.abstract)}</p></details>` : ""}
       <div class="card-actions">
-        <button class="gist">Get the gist</button>
-        <button class="save" ${p.in_library ? "disabled" : ""}>${p.in_library ? "Saved" : "Save"}</button>
-        <a href="${esc(p.url)}" target="_blank" rel="noopener">arXiv</a>
+        ${canOpen(p)
+          ? `<button class="gist">Get the gist</button><button class="save" ${p.in_library ? "disabled" : ""}>${p.in_library ? "Saved" : "Save"}</button>`
+          : `<span class="muted small">Not on arXiv, so it can't be opened here</span>`}
+        <a href="${esc(p.url)}" target="_blank" rel="noopener">${p.url?.includes("arxiv.org") ? "arXiv" : "Semantic Scholar"}</a>
         ${(p.tags || []).length ? `<span class="tag">${(p.tags || []).map(esc).join(", ")}</span>` : ""}
       </div>
     </article>`).join("");
   $$(".card").forEach((c) => {
     const p = state.feed.find((x) => x.id === c.dataset.id);
+    if (!$(".gist", c)) return;
     $(".gist", c).onclick = () => openPaper({ query: p.id, paper: p });
     $(".save", c).onclick = async (e) => { await api("/api/save", { method: "POST", body: JSON.stringify({ paper: p }) }); p.in_library = true; e.target.textContent = "Saved"; e.target.disabled = true; };
   });
 }
-["#f-text", "#f-imp", "#f-rel", "#f-age", "#f-cat", "#f-topic", "#f-code", "#f-hide", "#f-sort"].forEach((s) => $(s).addEventListener("input", renderFeed));
+["#f-text", "#f-up", "#f-rel", "#f-age", "#f-tag", "#f-code", "#f-cites", "#f-open", "#f-hide", "#f-sort"].forEach((s) => $(s).addEventListener("input", renderFeed));
 
 $("#d-run").onclick = async () => {
-  if (!state.config.interests.length) return banner("Add at least one interest in Settings first.", "warn", { label: "Open settings", fn: openSettings });
-  const res = await api("/api/discover", { method: "POST", body: JSON.stringify({ days: +$("#d-days").value }) });
-  if (res.started === false) banner("A search is already running.", "info");
-  pollDiscover();
+  const body = state.mode === "new"
+    ? { mode: "new", days: +$("#d-days").value }
+    : { mode: "classics", topic: $("#d-topic").value.trim(), year_from: $("#d-from").value, year_to: $("#d-to").value };
+  if (state.mode === "classics" && !body.topic) return banner("Type a topic first, like “reinforcement learning”.", "warn");
+  try {
+    const res = await api("/api/discover", { method: "POST", body: JSON.stringify(body) });
+    if (res.started === false) banner("A search is already running.", "info");
+    pollDiscover(state.mode);
+  } catch (err) { banner(err.message); }
 };
+$("#d-topic").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#d-run").click(); });
 
 // ---------------- plain-English titles
 // Saved in the settings so Search on the server skips titles too when this is off.
@@ -423,14 +466,16 @@ async function ensurePlainTitles() {
   const note = $("#feed-updated"), was = note.textContent;
   note.innerHTML = `<span class="spinner"></span>Simplifying titles…`;
   try {
-    const res = await api("/api/plain-titles", { method: "POST", body: JSON.stringify({ level }) });
+    const mode = state.mode;
+    const res = await api("/api/plain-titles", { method: "POST", body: JSON.stringify({ level, mode }) });
+    if (mode !== state.mode) return;
     state.feed.forEach((p) => { if (res.titles[p.id]) (p.plain = p.plain || {})[res.level] = res.titles[p.id]; });
     if (res.level === state.level) renderFeed();
   } catch (err) { banner(`Couldn't simplify titles: ${err.message}`); }
   finally { titlesBusy = null; note.textContent = was; }
 }
 
-async function pollDiscover() {
+async function pollDiscover(mode = state.mode) {
   $("#d-run").disabled = true; $("#d-run").textContent = "Searching…";
   for (;;) {
     const s = await api("/api/discover/status");
@@ -439,13 +484,13 @@ async function pollDiscover() {
     await new Promise((r) => setTimeout(r, 1200));
   }
   $("#d-run").disabled = false; $("#d-run").textContent = "Search";
-  loadFeed();
+  if (mode === state.mode) loadFeed();
 }
 
 // ---------------- boot
 (async () => {
   await loadConfig();
-  await loadFeed();
+  setMode(localStorage.getItem("discoverMode") === "classics" ? "classics" : "new");
   const s = await api("/api/discover/status");
   if (s.running) pollDiscover();
 })();
